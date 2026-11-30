@@ -83,7 +83,7 @@ function classify(value, isPgm, info) {
 const COLORS = [
     [116, 126, 129], // unknown: flat, neutral gray
     [207, 216, 214], // free: flat, light floor
-    [63, 78, 85],    // occupied interior footprint
+    [59, 72, 86],    // occupied interior footprint (#3B4856)
 ];
 
 export function mapPixels(categories, width, height, surveyExterior = null) {

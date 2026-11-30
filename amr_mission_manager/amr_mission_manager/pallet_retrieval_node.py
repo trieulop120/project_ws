@@ -39,14 +39,15 @@ from rclpy.parameter import Parameter
 from geometry_msgs.msg import PoseArray, PoseStamped
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import Odometry
-from action_msgs.msg import GoalStatusArray
+from action_msgs.msg import GoalStatus, GoalStatusArray
 from rclpy.duration import Duration
 from rclpy.time import Time
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, Int8MultiArray, String
-from std_srvs.srv import Empty, Trigger
+from std_srvs.srv import Trigger
 import tf2_ros
 
+from amr_mission_manager.nav_retry import NAV_RETRY_DELAY_S, NAV_RETRY_LIMIT
 from amr_mission_manager.shelf_model import ShelfModel, FULL
 
 
@@ -74,6 +75,10 @@ def status_counter(status, field):
     """JSON null/bool/missing must never be treated as an operation counter."""
     value = status.get(field) if isinstance(status, dict) else None
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+class StanceNavigationError(RuntimeError):
+    """Restaging failed before the alignment service was called."""
 
 
 class PalletRetrievalNode(Node):
@@ -119,6 +124,7 @@ class PalletRetrievalNode(Node):
         self._recovery_pm_session = None
         self._recovery_stop_future = None
         self._route_request_pending = None
+        self._home_retry_count = 0
         self._resumed_pm_after = 0.0
         self._resumed_pm_id = 0
         self._last_status = None
@@ -188,10 +194,9 @@ class PalletRetrievalNode(Node):
             Trigger, '/pallet_mission/retrieval_detector_stop')
         self._release_cli = self.create_client(Trigger, '/pallet_mission/retrieval_release')
         self._backoff_cli = self.create_client(Trigger, '/pallet_mission/retrieval_backoff')
-        self._d1_d2_cli = self.create_client(Empty,
-                                             '/mission_manager/trigger_d1_to_d2')
-        self._home_cli = self.create_client(Empty,
-                                            '/mission_manager/trigger_return_home')
+        self._d1_d2_cli = self.create_client(Trigger, '/mission_manager/trigger_d1_to_d2_ack')
+        self._home_cli = self.create_client(Trigger,
+                                            '/mission_manager/trigger_return_home_ack')
         self.create_timer(1.0, self._publish_status_heartbeat)
         self.get_logger().info('Operator-triggered Auto pallet retrieval coordinator ready')
 
@@ -359,6 +364,7 @@ class PalletRetrievalNode(Node):
             self._expected_pm_session = pm.get('session_id')
             self._resume_stage, self._resume_slot = 0, slot
             self._issued_stages = {}
+            self._home_retry_count = 0
             self._saved_target = None
             self._recovery_pm_session = None
             self._resumed_pm_after = 0.0
@@ -425,8 +431,9 @@ class PalletRetrievalNode(Node):
                 return res
             res.success, res.message = False, 'No retrieval mission is active'
             return res
-        self._cancel_event.set()
-        active_goal = self._active_nav_goal
+        with self._lock:
+            self._cancel_event.set()
+            active_goal = self._active_nav_goal
         if active_goal is not None:
             try:
                 active_goal.cancel_goal_async()
@@ -509,16 +516,16 @@ class PalletRetrievalNode(Node):
         return (math.hypot(pose[0] - target[0], pose[1] - target[1]) <= radius
                 and abs(math.degrees(dyaw)) <= float(self.get_parameter('stance_yaw_tol_deg').value))
 
-    def _wait_stance_stopped(self, target, radius):
+    def _wait_stance_stopped(self, target, radius, *, not_before=0.0, deadline=math.inf):
         # let the robot come to rest
         started = time.monotonic()
-        end = started + float(self.get_parameter('stance_stop_timeout_s').value)
+        end = min(deadline, started + float(self.get_parameter('stance_stop_timeout_s').value))
         with self._lock:
             self._stance_stopped_since = None
         while rclpy.ok() and time.monotonic() < end:
             self._raise_if_cancelled()
             now = time.monotonic()
-            reached = self._stance_reached(target, radius)
+            reached = target is None or self._stance_reached(target, radius)
             with self._lock:
                 speed = self._odom_speed
                 stopped = (self._odom_t >= started and now - self._odom_t <= 0.5
@@ -533,7 +540,8 @@ class PalletRetrievalNode(Node):
                     self._stance_stopped_since = None
                 elif self._stance_stopped_since is None:
                     self._stance_stopped_since = now
-                elif now - self._stance_stopped_since >= float(self.get_parameter('stance_settle_s').value):
+                elif (now >= not_before and now - self._stance_stopped_since >=
+                      float(self.get_parameter('stance_settle_s').value)):
                     return
             time.sleep(0.05)
         raise RuntimeError('Retrieval stance stop/position/yaw confirmation timed out')
@@ -627,20 +635,38 @@ class PalletRetrievalNode(Node):
             return
         goal = PoseStamped()
         goal.header.frame_id = 'map'
-        goal.header.stamp = self.get_clock().now().to_msg()
         goal.pose.position.x = gx
         goal.pose.position.y = gy
         goal.pose.orientation.z = math.sin(yaw / 2.0)
         goal.pose.orientation.w = math.cos(yaw / 2.0)
+        nav_goal = NavigateToPose.Goal()
+        nav_goal.pose = goal
+        deadline = time.monotonic() + timeout_s
+        for attempt in range(NAV_RETRY_LIMIT + 1):
+            if self._stance_attempt(nav_goal, target, slot, handoff_m, hold_s, abort_ok_m, deadline):
+                return
+            if attempt == NAV_RETRY_LIMIT:
+                raise RuntimeError(f'Nav2 aborted at {slot or "D_1"} after {attempt} retries (status=6)')
+            retry_at = time.monotonic() + NAV_RETRY_DELAY_S
+            self._status('NAVIGATING_TO_D1',
+                         f'Nav2 aborted (6), retry {attempt+1}/{NAV_RETRY_LIMIT} in {NAV_RETRY_DELAY_S}s',
+                         self._resume_slot, nav_leg='slot' if slot else 'd1')
+            self._wait_stance_stopped(None, 0.0, not_before=retry_at, deadline=deadline)
+
+    def _stance_attempt(self, nav_goal, target, slot, handoff_m, hold_s, abort_ok_m, deadline):
+        """Return False only for our terminal abort outside the handoff tolerance."""
         if not self._nav.wait_for_server(timeout_sec=5.0):
             raise RuntimeError('NavigateToPose server is unavailable')
         self._raise_if_cancelled()
-        nav_goal = NavigateToPose.Goal()
-        nav_goal.pose = goal
-        future = self._nav.send_goal_async(nav_goal)
-        self._stance_pending = future
+        if time.monotonic() >= deadline:
+            raise RuntimeError('Retrieval stance navigation timed out')
+        nav_goal.pose.header.stamp = self.get_clock().now().to_msg()
+        with self._lock:
+            self._raise_if_cancelled()
+            future = self._nav.send_goal_async(nav_goal)
+            self._stance_pending = future
         try:
-            handle = self._wait_future(future, 10.0)
+            handle = self._wait_future(future, min(10.0, deadline - time.monotonic()))
         except Exception:
             future.add_done_callback(self._cancel_late_stance_goal)
             self._stop_stance_navigation()
@@ -657,11 +683,10 @@ class PalletRetrievalNode(Node):
 
         result_fut = handle.get_result_async()
         result_fut.add_done_callback(lambda done: self._release_stance_goal(handle, done))
-        end = time.monotonic() + timeout_s
         near_t0 = None
         handed_off = False
         try:
-            while rclpy.ok() and not result_fut.done() and time.monotonic() < end:
+            while rclpy.ok() and not result_fut.done() and time.monotonic() < deadline:
                 self._raise_if_cancelled()
                 if handoff_m > 0.0 and self._stance_reached(target, handoff_m):
                     if near_t0 is None:
@@ -694,14 +719,23 @@ class PalletRetrievalNode(Node):
                 pass
             elif status == 6 or (status == 5 and handed_off):
                 if not self._stance_reached(target, abort_ok_m):
+                    if status == GoalStatus.STATUS_ABORTED and not handed_off and time.monotonic() < deadline:
+                        self._release_stance_goal(handle, result_fut)
+                        return False
                     raise RuntimeError(f'Nav2 did not reach retrieval stance (status={status})')
             else:
                 raise RuntimeError(f'Retrieval stance navigation ended with status={status}')
             self._release_stance_goal(handle, result_fut)
             self._wait_stance_stopped(target, abort_ok_m)
+            return True
         except Exception:
             self._stop_stance_navigation(handle, result_fut)
             raise
+
+    def _fresh_camera_stamp(self, stamp):
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        age_ns = self.get_clock().now().nanoseconds - stamp_ns
+        return stamp_ns if stamp_ns > 0 and -250_000_000 <= age_ns <= 2_000_000_000 else 0
 
     def _stable_target(self, slot, enabled_at):
         timeout = float(self.get_parameter('candidate_timeout_s').value)
@@ -710,12 +744,15 @@ class PalletRetrievalNode(Node):
         deadline = time.monotonic() + startup_timeout
         previous = None
         stable = 0
-        matches = []
+        best_stable = 0
+        last_match_at = 0.0
+        missed_frame = False
         last_seen = 0.0
-        saw_any_candidate = False
-        saw_nonmatching_candidate = False
+        last_stamp = 0
+        last_rejection = ''
+        saw_missing_shelf_tf = False
+        saw_localized_detection = False
         saw_ambiguous_candidate = False
-        saw_raw_detection = False
         saw_unlocalized_detection = False
         saw_inference_frame = False
         last_invalid_status_t = 0.0
@@ -743,8 +780,8 @@ class PalletRetrievalNode(Node):
                     deadline = time.monotonic() + timeout
                 if counts is not None:
                     detected_count, localized_count = counts
-                    saw_raw_detection |= detected_count > 0
                     saw_unlocalized_detection |= detected_count > 0 and localized_count == 0
+                    saw_localized_detection |= localized_count > 0
             if (pm and pm_t >= enabled_at and pm.get('state') in ('STOPPED', 'FAILED')):
                 raise RuntimeError('Pallet retrieval was stopped by the operator')
             if (supervisor and supervisor_t >= enabled_at and
@@ -760,27 +797,42 @@ class PalletRetrievalNode(Node):
                 time.sleep(0.02)
                 continue
             last_seen = seen
-            if msg.poses:
-                saw_any_candidate = True
+            stamp = msg.header.stamp
+            stamp_ns = self._fresh_camera_stamp(stamp)
+            if msg.header.frame_id != 'map' or stamp_ns <= last_stamp:
+                time.sleep(0.02)
+                continue
+            last_stamp = stamp_ns
+            if not msg.poses:
+                # One empty localization frame may interrupt an otherwise
+                # stable target. It provides no positive observation.
+                if missed_frame or seen - last_match_at > 3.0:
+                    previous, stable = None, 0
+                missed_frame = True
+                continue
             try:
                 shelf_pose = self._lookup_shelf_front()
-            except Exception:
+            except tf2_ros.TransformException:
+                saw_missing_shelf_tf = True
+                previous, stable = None, 0
                 time.sleep(0.05)
                 continue
             matches = []
             for pose in msg.poses:
                 detected = (pose.position.x, pose.position.y, pose.position.z,
                             yaw_from_quaternion(pose.orientation))
-                ok, _why = self._model.retrieval_pose_match(slot, detected, shelf_pose)
+                ok, why = self._model.retrieval_pose_match(slot, detected, shelf_pose)
                 if ok:
                     matches.append(detected)
                 else:
-                    saw_nonmatching_candidate = True
+                    last_rejection = why
+                    self.get_logger().info(f'[RETRIEVAL_POSE_REJECTED] {why}',
+                                           throttle_duration_sec=1.0)
             if len(matches) > 1:
                 saw_ambiguous_candidate = True
             if len(matches) == 1:
                 candidate = matches[0]
-                if previous is not None:
+                if previous is not None and seen - last_match_at <= 3.0:
                     distance = math.dist(candidate[:3], previous[:3])
                     dyaw = abs(math.atan2(math.sin(candidate[3] - previous[3]),
                                           math.cos(candidate[3] - previous[3])))
@@ -788,34 +840,35 @@ class PalletRetrievalNode(Node):
                 else:
                     stable = 1
                 previous = candidate
+                last_match_at = seen
+                missed_frame = False
+                best_stable = max(best_stable, stable)
                 if stable >= needed:
                     out = PoseStamped()
                     out.header.frame_id = 'map'
-                    out.header.stamp = self.get_clock().now().to_msg()
+                    out.header.stamp = stamp
                     out.pose.position.x, out.pose.position.y, out.pose.position.z = candidate[:3]
                     out.pose.orientation.z = math.sin(candidate[3] / 2.0)
                     out.pose.orientation.w = math.cos(candidate[3] / 2.0)
                     return out
             else:
-                # Zero means the selected pallet is not visible; more than one
-                # means the slot match is ambiguous. Neither can start a pick.
+                # A frame showing a different or ambiguous target breaks the track.
                 previous, stable = None, 0
             time.sleep(0.05)
-        timeout = float(self.get_parameter('candidate_timeout_s').value)
         if saw_ambiguous_candidate:
             reason = f'Multiple pallet detections matched {slot}; target is ambiguous'
+        elif best_stable:
+            reason = (f'Pallet matched {slot} but was not stable within {timeout:.0f}s '
+                      f'({best_stable}/{needed} matching frames)')
+        elif last_rejection:
+            reason = f'No valid pallet matched {slot} within {timeout:.0f}s: {last_rejection}'
+        elif saw_missing_shelf_tf:
+            reason = f'Localized pallet poses for {slot} could not be checked: shelf_front TF unavailable'
+        elif saw_localized_detection:
+            reason = f'Detector localized a pallet, but no fresh map-frame pose was available for {slot}'
         elif saw_unlocalized_detection:
-            reason = (f'Pallet detections were visible at {slot}, but depth/yaw '
-                      'localization produced no valid pose')
-        elif saw_nonmatching_candidate:
-            reason = (f'No valid pallet matched {slot} within {timeout:.0f}s; '
-                      'a pallet may be in another slot/level, or an object may be '
-                      'blocking the selected slot')
-        elif saw_any_candidate:
-            reason = (f'No pallet matched {slot} within {timeout:.0f}s; '
-                      'the selected slot may contain a non-pallet object or be occluded')
-        elif saw_raw_detection:
-            reason = f'Pallet was detected at {slot}, but no pose matched its rack TF'
+            reason = (f'Pallet detections were visible at {slot}, but depth/yaw/TF '
+                      'produced no valid pose')
         elif not saw_inference_frame:
             reason = (f'Detector start was accepted, but no inference frames were received '
                       f'within {startup_timeout:.0f}s; check detector readiness and camera '
@@ -844,33 +897,109 @@ class PalletRetrievalNode(Node):
             raise RuntimeError(result.message if result else f'Service timed out: {client.srv_name}')
         return result.message
 
-    def _run_route_mission(self, client, name, timeout=180.0):
+    def _request_route(self, client, name, request, deadline):
         if not client.wait_for_service(timeout_sec=5.0):
             raise RuntimeError(f'Mission service unavailable: {client.srv_name}')
+        self._raise_if_cancelled()
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'Mission {name} timed out before sending a goal')
         started_at = time.monotonic()
         started_wall = time.time()
-        future = client.call_async(Empty.Request())
-        self._route_request_pending = future
-        result = self._wait_future(future, 15.0)
+        with self._lock:
+            self._raise_if_cancelled()
+            future = client.call_async(request)
+            self._route_request_pending = future
+        result = self._wait_future(future, min(15.0, deadline - started_at))
         if future.done():
             self._route_request_pending = None
+        self._raise_if_cancelled()
         if result is None:
             raise RuntimeError(f'Mission request timed out: {name}')
-        deadline = time.monotonic() + timeout
+        return result, started_at, started_wall
+
+    def _wait_route_result(self, name, started_at, started_wall, deadline, run_id=None):
         while time.monotonic() < deadline:
             self._raise_if_cancelled()
             with self._lock:
                 status = self._mission_status
                 status_t = self._mission_status_t
             if (status and status_t >= started_at and status.get('mission') == name
-                    and float(status.get('timestamp', 0.)) >= started_wall):
-                state = status.get('state')
-                if state == 'SUCCEEDED':
-                    return
-                if state in ('ABORTED', 'CANCELED', 'FAILED', 'RECOVERY', 'STOPPED'):
-                    raise RuntimeError(status.get('reason') or f'{name} {state.lower()}')
+                    and float(status.get('timestamp', 0.)) >= started_wall
+                    and (run_id is None or status.get('run_id') == run_id)):
+                if status.get('state') in ('SUCCEEDED', 'ABORTED', 'CANCELED', 'FAILED',
+                                          'RECOVERY', 'STOPPED'):
+                    return status
+                if run_id is not None and status.get('state') == 'UNKNOWN':
+                    raise RuntimeError(status.get('reason') or f'{name} outcome is unknown')
             time.sleep(0.1)
         raise RuntimeError(f'Mission {name} did not report success in time')
+
+    def _run_route_mission(self, client, name, timeout=180.0):
+        deadline = time.monotonic() + timeout
+        status, _, _ = self._acknowledged_route(client, name, deadline)
+        if status.get('state') != 'SUCCEEDED':
+            raise RuntimeError(status.get('reason') or f'{name} {status["state"].lower()}')
+
+    def _acknowledged_route(self, client, name, deadline):
+        result, started_at, started_wall = self._request_route(client, name, Trigger.Request(), deadline)
+        if not result.success:
+            raise RuntimeError(result.message or f'{name} goal was not accepted')
+        prefix = 'Nav2 accepted run='
+        run_text = result.message[len(prefix):] if result.message.startswith(prefix) else ''
+        if not run_text.isascii() or not run_text.isdecimal():
+            raise RuntimeError(f'{name} acknowledgement is missing its run ID')
+        status = self._wait_route_result(name, started_at, started_wall, deadline, int(run_text))
+        return status, started_at, run_text
+
+    def _wait_home_retry_ready(self, aborted, started_at, deadline):
+        start = time.monotonic()
+        end = min(deadline, start + float(self.get_parameter('stance_stop_timeout_s').value))
+        while time.monotonic() < end:
+            self._raise_if_cancelled()
+            now = time.monotonic()
+            with self._lock:
+                if self._mission_status is not aborted:
+                    raise RuntimeError('Navigation ownership changed after RETURN_HOME aborted')
+                pm, supervisor = self._pm_status or {}, self._supervisor or {}
+                speed = self._odom_speed
+                ready = (self._nav_status_t >= started_at and self._nav_goal_active is False
+                         and self._active_nav_goal is None and self._stance_pending is None
+                         and self._route_request_pending is None
+                         and now - self._supervisor_t <= 2.0
+                         and supervisor.get('state') in ('IDLE', 'DONE', 'FAILED', 'STOPPED')
+                         and now - self._pm_status_t <= 2.0 and pm.get('cargo') is False
+                         and pm.get('state') == 'DONE' and not (pm.get('recovery') or {}).get('stop_pending')
+                         and self._odom_t >= start and now - self._odom_t <= 0.5
+                         and speed is not None and speed[0] <= 0.02 and speed[1] <= 0.04)
+                if self._stance_stopped_since is None or not ready:
+                    self._stance_stopped_since = now if ready else None
+                settled_since = self._stance_stopped_since
+            if (now - start >= NAV_RETRY_DELAY_S and settled_since is not None and now - settled_since >=
+                    float(self.get_parameter('stance_settle_s').value) and self._nav.server_is_ready()):
+                return
+            time.sleep(0.05)
+        raise RuntimeError('RETURN_HOME aborted; Nav2 idle and stationary robot were not confirmed for retry')
+
+    def _run_home_route(self, slot, timeout=180.0):
+        name = 'return_home'
+        deadline = time.monotonic() + timeout
+        while True:
+            status, started_at, run_text = self._acknowledged_route(self._home_cli, name, deadline)
+            if status.get('state') == 'SUCCEEDED':
+                return
+            reason = status.get('reason') or f'{name} {status["state"].lower()}'
+            if (self._home_retry_count >= NAV_RETRY_LIMIT or status.get('state') != 'ABORTED'
+                    or status.get('result_status') != GoalStatus.STATUS_ABORTED
+                    or status.get('busy') is not False):
+                raise RuntimeError(reason)
+            with self._lock:
+                self._stance_stopped_since = None
+            self._status('RETURNING_HOME',
+                         f'Nav2 aborted (6), HOME retry {self._home_retry_count+1}/{NAV_RETRY_LIMIT} '
+                         f'in {NAV_RETRY_DELAY_S}s', slot)
+            self._wait_home_retry_ready(status, started_at, deadline)
+            self._home_retry_count += 1
+            self.get_logger().info(f'[RETURN_HOME_RETRY] run={self._run_id} aborted_leg={run_text}')
 
     def _wait_pm_state(self, states, timeout, after_t=0.0, after_operation_id=None, after_resume_id=0):
         deadline = time.monotonic() + timeout
@@ -1039,11 +1168,15 @@ class PalletRetrievalNode(Node):
             if not self._stance_reached(target, radius):
                 self._status('AUTO_RECOVERING',
                              f'Waiting pose for {slot} drifted; navigating back before alignment', slot)
-                self._navigate_to_slot_stance(slot)
+                try:
+                    self._navigate_to_slot_stance(slot)
+                except Exception as exc:
+                    raise StanceNavigationError(str(exc)) from exc
             self._pm_step(self._align_cli, {'READY'}, 180.)
             self._wait_stance_stopped(self._slot_stance(slot), float(self.get_parameter('d1_abort_ok_m').value))
         elif stage == 4:
             self._status('LOADING_DETECTOR', 'Loading pallet detector for fresh samples', slot)
+            self._saved_target = None
             self._call(self._detector_start_cli)
             enabled_at = time.monotonic()
             self._candidate_enable_pub.publish(Bool(data=True))
@@ -1054,11 +1187,20 @@ class PalletRetrievalNode(Node):
                 self._candidate_enable_pub.publish(Bool(data=False))
                 self._call(self._detector_stop_cli, timeout=2.)
         elif stage == 5:
-            if self._saved_target is None:
-                raise RuntimeError('No saved retrieval target')
-            self._selected_slot_pub.publish(String(data=slot))
-            self._selected_pose_pub.publish(self._saved_target)
-            time.sleep(.15)
+            if stage not in self._issued_stages:
+                if self._saved_target is None or not self._fresh_camera_stamp(self._saved_target.header.stamp):
+                    self._wait_stance_stopped(self._slot_stance(slot),
+                                              float(self.get_parameter('d1_abort_ok_m').value))
+                    pm = self._pm_status or {}
+                    h = pm.get('lift_cm')
+                    if (time.monotonic() - self._pm_status_t > 2.0 or pm.get('cargo') is not False
+                            or h is None or not math.isfinite(float(h)) or abs(float(h)) > 1.0):
+                        raise RuntimeError('Fresh low lift and empty cargo feedback required to rescan the slot')
+                    self._run_step(4, slot)
+                self._selected_slot_pub.publish(String(data=slot))
+                self._selected_pose_pub.publish(self._saved_target)
+                time.sleep(.15)
+                self._raise_if_cancelled()
             self._status('PICKING', f'Approaching detected pallet, then retrieving from {slot}', slot)
             self._pm_step(self._pick_cli, {'CARRYING'}, float(self.get_parameter('pick_timeout_s').value))
         elif stage == 6:
@@ -1072,7 +1214,7 @@ class PalletRetrievalNode(Node):
             self._pm_step(self._backoff_cli, {'DONE'}, 30.)
         elif stage == 9:
             self._status('RETURNING_HOME', 'Returning to HOME', slot)
-            self._run_route_mission(self._home_cli, 'return_home', timeout=180.)
+            self._run_home_route(slot)
 
     def _run(self, slot, resuming=False):
         try:
@@ -1094,6 +1236,7 @@ class PalletRetrievalNode(Node):
                     # the next iteration restages via Nav2 if necessary.
                     pm = self._pm_status or {}
                     if (self._resume_stage == 3
+                            and not isinstance(exc, StanceNavigationError)
                             and 3 not in self._issued_stages
                             and not self._cancel_event.is_set()
                             and pm.get('cargo') is False

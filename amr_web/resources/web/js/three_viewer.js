@@ -4,12 +4,12 @@ import {createRouteMarkerLayer} from './route_marker_layer.js?v=1.4.0';
 import * as THREE from 'three';
 import { OrbitControls } from '../vendor/three/OrbitControls.js';
 import { buildWallSurfaceData, createCloudBoundary, createDisplayVariants, decodeMap, mapWorldCorners,
-         normalizeMapInfo, occupiedFootprintCells, rackWallClipping, resolveObstacles } from './map_geometry.js?v=2.8.0';
+         normalizeMapInfo, occupiedFootprintCells, rackWallClipping, resolveObstacles } from './map_geometry.js?v=2.8.1';
 import { normalizeSemanticLayout } from './semantic_layout.js?v=1.5.0';
 import { createSemanticScene } from './semantic_scene.js?v=1.9.0';
-import { createPointCloudLayer } from './point_cloud_layer.js?v=2.5.0';
-import {createLaserObstacleLayer} from './laser_obstacle_layer.js';
-import {laserCoverage} from './laser_obstacles.js?v=1.1.0';
+import { createPointCloudLayer } from './point_cloud_layer.js?v=2.6.2';
+import {createLaserObstacleLayer} from './laser_obstacle_layer.js?v=1.1.0';
+import {laserCoverage, modelCoverage, MODEL_FACE_MARGIN_M} from './laser_obstacles.js?v=1.2.0';
 import { createRobotModel } from './robot_model.js?v=1.4.0';
 
 // Viewer owns only its WebGL resources. ROS data and the existing 2D canvas stay elsewhere.
@@ -80,8 +80,7 @@ export function createViewer(onError = () => {}, onModelStatus = () => {}, onFol
         planLayer?.tick(timestamp);
         if (semanticScene?.hasCarried() && timestamp - lastCargoRefresh >= 120) {
             lastCargoRefresh = timestamp;
-            refreshScanStrip();
-            cloudLayer?.refresh();
+            refreshSensorCoverage();
         }
         laserLayer?.tick(timestamp);
         controls.update();
@@ -194,8 +193,7 @@ export function createViewer(onError = () => {}, onModelStatus = () => {}, onFol
             planLayer = createNavPlanLayer(scene);
             semanticScene = createSemanticScene(scene, () => {
                 contactShadows?.setSemantic(semanticScene.getFootprints(false));
-                refreshScanStrip();
-                cloudLayer?.refresh();
+                refreshSensorCoverage();
             }, () => robotVisible && !!targetPose && hasDisplayedPose);
             cloudLayer = createPointCloudLayer(scene, reconcileObstacles, {
                 acceptPoint: (point, sensorOrigin) =>
@@ -391,33 +389,35 @@ export function createViewer(onError = () => {}, onModelStatus = () => {}, onFol
         if (grid) grid.visible = true;
     }
 
-    function buildSurfaceMesh(surface, color, topColor = null) {
+    function buildSurfaceMesh(surface) {
         const geometry = new THREE.BufferGeometry();
         geometry.setAttribute('position', new THREE.BufferAttribute(surface.positions, 3));
         geometry.setAttribute('normal', new THREE.BufferAttribute(surface.normals, 3));
         geometry.setIndex(new THREE.BufferAttribute(surface.indices, 1));
-        if (topColor !== null) {
-            const base = new THREE.Color(color), highlight = new THREE.Color(topColor);
-            const colors = new Float32Array(surface.positions.length);
-            let topZ = -Infinity;
-            for (let index = 2; index < surface.positions.length; index += 3) {
-                topZ = Math.max(topZ, surface.positions[index]);
-            }
-            for (let index = 0; index < surface.positions.length; index += 3) {
-                const selected = surface.normals[index+2] > 0.99 &&
-                    surface.positions[index+2] >= topZ - 1e-5 ? highlight : base;
-                colors[index] = selected.r;
-                colors[index+1] = selected.g;
-                colors[index+2] = selected.b;
-            }
-            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        const base = new THREE.Color(0x3b4856), highlight = new THREE.Color(0x64748b);
+        const colors = new Float32Array(surface.positions.length);
+        let topZ = -Infinity;
+        for (let index = 2; index < surface.positions.length; index += 3) {
+            topZ = Math.max(topZ, surface.positions[index]);
         }
+        for (let index = 0; index < surface.positions.length; index += 3) {
+            const selected = surface.normals[index+2] > 0.99 &&
+                surface.positions[index+2] >= topZ - 1e-5 ? highlight : base;
+            colors[index] = selected.r;
+            colors[index+1] = selected.g;
+            colors[index+2] = selected.b;
+        }
+        geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
         geometry.computeBoundingSphere();
         const mesh = new THREE.Mesh(geometry,
-            new THREE.MeshLambertMaterial({color: topColor === null ? color : 0xffffff,
-                                           vertexColors: topColor !== null,
+            new THREE.MeshLambertMaterial({vertexColors: true,
                                            side: THREE.DoubleSide}));
         return mesh;
+    }
+
+    function refreshSensorCoverage() {
+        refreshScanStrip();
+        cloudLayer?.setCoverage(modelCoverage(semanticScene.getFootprints(robotRoot?.visible)));
     }
 
     function refreshScanStrip() {
@@ -427,7 +427,8 @@ export function createViewer(onError = () => {}, onModelStatus = () => {}, onFol
         if (lidarHeight) {
             for (const object of semanticScene.getFootprints(robotRoot?.visible)) {
                 if (object.type !== 'rack' && (object.z >= lidarHeight || object.z + object.height <= 0)) continue;
-                for (const index of occupiedFootprintCells(interior, mapInfo, object)) omitted.add(index);
+                const pad = object.suppressCloud === false ? 0 : MODEL_FACE_MARGIN_M;
+                for (const index of occupiedFootprintCells(interior, mapInfo, object, pad)) omitted.add(index);
             }
         }
         const key = JSON.stringify([displayMode, lidarHeight, [...omitted].sort((a,b) => a-b)]);
@@ -446,7 +447,7 @@ export function createViewer(onError = () => {}, onModelStatus = () => {}, onFol
         const surface = buildWallSurfaceData(mask, mapInfo, [], lidarHeight);
         if (!surface.indices.length) return;
         scanMask = mask;
-        scanMesh = buildSurfaceMesh(surface, 0x3f4e55);
+        scanMesh = buildSurfaceMesh(surface);
         scanMesh.name = 'LiDAR footprint';
         mapGroup.add(scanMesh);
     }
@@ -495,7 +496,7 @@ export function createViewer(onError = () => {}, onModelStatus = () => {}, onFol
         const key = JSON.stringify(clipping.cuts.map(({x,y,width,depth,yaw}) => [x,y,width,depth,yaw]));
         if (variant.cutKey === key) return;
         const surface = buildWallSurfaceData(evidence.wall,info,clipping.cuts,null,variant.contours);
-        const mesh = surface.indices.length ? buildSurfaceMesh(surface,0x6f8b90,0x9bb4b8) : null;
+        const mesh = surface.indices.length ? buildSurfaceMesh(surface) : null;
         if (mesh) {
             mesh.name = 'Perimeter wall';
             mesh.visible = mode === displayMode && wallsVisible;

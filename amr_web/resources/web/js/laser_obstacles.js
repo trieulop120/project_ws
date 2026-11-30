@@ -2,6 +2,7 @@
 // replaces the last observed shape of a track instead of accumulating points.
 export const LASER_MAX_STRIPS = 256;
 export const LASER_UPDATE_MS = 100;
+export const MODEL_FACE_MARGIN_M = .02;
 const MAX_BEAMS = 8192;
 const MAX_TRACKS = 48;
 const MAX_POINTS_PER_CLUSTER = 72;
@@ -236,13 +237,29 @@ export function clipLaserStrips(clusters, covered, step = .02) {
     return strips;
 }
 
-// Exact footprint/height matching for models, and a small registration
-// allowance around an occupied raster cell. Clip only the covered part.
+// Test a measured return against the oriented volumes drawn in the scene.
+// Two centimetres covers small registration errors on an observed face.
+// For placeholder cartons only the visible volume itself is authoritative.
+export function modelCoverage(models) {
+    const shapes = models.map(model => {
+        const pad = model.suppressCloud === false ? 0 : MODEL_FACE_MARGIN_M;
+        const vertical = model.suppressCloud === false || model.exactCoverage ? pad : .04;
+        return {x:model.x, y:model.y, bottom:model.z-vertical, top:model.z+model.height+vertical,
+            halfX:model.width/2+pad, halfY:model.depth/2+pad,
+            c:Math.cos(model.yaw ?? 0), s:Math.sin(model.yaw ?? 0)};
+    });
+    return (x,y,z) => shapes.some(shape => {
+        if (z < shape.bottom || z > shape.top) return false;
+        const dx = x-shape.x, dy = y-shape.y;
+        return Math.abs(dx*shape.c+dy*shape.s) <= shape.halfX &&
+            Math.abs(-dx*shape.s+dy*shape.c) <= shape.halfY;
+    });
+}
+
 export function laserCoverage(info, wall, interior, boundary, models) {
     const {width,height,resolution,origin} = info;
     const c = Math.cos(origin.theta), s = Math.sin(origin.theta);
-    const footprints = models.filter(model => model.suppressCloud !== false)
-        .map(model => ({...model,c:Math.cos(model.yaw ?? 0),s:Math.sin(model.yaw ?? 0)}));
+    const coveredByModel = modelCoverage(models);
     return (x,y,z) => {
         if (!boundary.allowsPoint(x,y)) return true;
         const dx = x-origin.x, dy = y-origin.y;
@@ -256,13 +273,6 @@ export function laserCoverage(info, wall, interior, boundary, models) {
                 if (distance <= pad) return true;
             }
         }
-        return footprints.some(model => {
-            const zPad = model.exactCoverage ? 0 : .04;
-            const xyPad = model.exactCoverage ? 0 : .02;
-            if (z < model.z-zPad || z > model.z+model.height+zPad) return false;
-            const dx = x-model.x, dy = y-model.y;
-            return Math.abs(dx*model.c+dy*model.s) < model.width/2+xyPad &&
-                Math.abs(-dx*model.s+dy*model.c) < model.depth/2+xyPad;
-        });
+        return coveredByModel(x,y,z);
     };
 }

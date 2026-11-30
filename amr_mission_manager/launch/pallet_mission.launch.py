@@ -44,7 +44,7 @@ def generate_launch_description():
              '= 0.40 + khoang cach tu truc banh toi mui cang'),
         _arg('insert_speed', '0.10', 'van toc tien vao pallet (m/s)'),
         _arg('stop_dist_cm', '4.5', 'pick: nguong sieu am de dung (cm)'),
-        _arg('confirm_count', '1', 'so ban tin sieu am lien tiep duoi nguong de xac nhan'),
+        _arg('confirm_count', '2', 'so mau sieu am gan de xac nhan; cho phep xen mot lan mat echo'),
         _arg('sensor_wait_timeout_s', '2.0',
              'thoi gian dung cho sensor canh chinh bi stale truoc khi fail-stop'),
         _arg('auto_insert', 'true', 'true: toi diem dem xong tu canh goc + tien vao'),

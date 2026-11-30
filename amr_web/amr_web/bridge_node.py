@@ -720,7 +720,10 @@ class WebBridge(Node):
             return
 
         try:
-            img_data = image_to_json(msg, max_width=480, quality=60)
+            if cam_type == 'detect':
+                img_data = image_to_json(msg, max_width=640, quality=85)
+            else:
+                img_data = image_to_json(msg, max_width=480, quality=60)
             if img_data and self._loop and self._loop.is_running():
                 img_data['cam_mode'] = cam_type
                 asyncio.run_coroutine_threadsafe(

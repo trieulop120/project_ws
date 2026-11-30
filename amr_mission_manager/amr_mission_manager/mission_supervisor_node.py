@@ -30,6 +30,7 @@ Chạy (cùng pallet_mission.launch.py, KHONG chay them mission_manager rieng):
 
 import json
 import math
+from amr_mission_manager.nav_retry import NAV_RETRY_DELAY_S, NAV_RETRY_LIMIT
 from amr_mission_manager.detector_args import with_cargo_classes
 from amr_mission_manager.pallet_recovery import navigation_stopped
 from amr_mission_manager.aruco_route_gate import ArucoRouteGate, placement_leg
@@ -246,6 +247,7 @@ class MissionSupervisor(Node):
         self._recovery_still_since = None
         self._recovery_started = 0.0
         self._recovery_origin = None
+        self._scan_retry_operation = None
         self._recovery_route = None
         self._mission_trigger_pending = False
         self._navigation_stop_requests = []
@@ -290,6 +292,9 @@ class MissionSupervisor(Node):
         self._mission_nav_expected = None
         self._mission_nav_consumed_t = 0.0
         self._resume_free_nav = False
+        self._home_ack_id = None
+        self._home_retry_at = None
+        self._home_retry_count = 0
         self._terminal_after_home = DONE
         self._terminal_reason = ''
         # WAITING_SLOT: lan cuoi tham do /shelf/occupancy, va ly do khong co o
@@ -386,6 +391,10 @@ class MissionSupervisor(Node):
         if self._stale_step():
             return
         previous = self._state
+        if state != 'RETURN_HOME':
+            self._home_retry_at = None
+        if state not in ('RECOVERY', 'STOPPING'):
+            self._scan_retry_operation = None
         now = time.monotonic()
         if state in ('STOPPING', 'RECOVERY', IDLE, DONE, FAILED, STOPPED):
             if self._active_since is not None:
@@ -446,6 +455,10 @@ class MissionSupervisor(Node):
 
     def _handling_status(self):
         """Fine-grained safety activity while keeping the legacy mission state."""
+        if self._state in (GOTO_PICK, GOTO_D) and (self._mission_nav_status or {}).get('state') == 'RETRYING':
+            return 'AUTO_RECOVERING'
+        if self._state == 'RETURN_HOME' and self._home_retry_at is not None:
+            return 'AUTO_RECOVERING'
         if (self._pm_status_t > 0.0 and time.monotonic() - self._pm_status_t <= 1.5
                 and self._pm_handling_status in ('AUTO_RECOVERING', 'WAITING_FOR_SENSOR')):
             return self._pm_handling_status
@@ -617,6 +630,11 @@ class MissionSupervisor(Node):
         self._mission_nav_attempt_t = time.time()
         self._mission_nav_consumed_t = 0.0
         suffix = '_free_ack' if force_free else '_ack'
+        if mission == 'return_home':
+            self._home_ack_id = None
+            self._home_goal_sent_at = time.monotonic()
+            self._home_route = self._route_path_loaded
+            self._home_pm_session = self._pm_session_id
         svc = f'/{self.p["mission_manager_node"]}/trigger_{mission}{suffix}'
         cli = self._service_client(Trigger, svc)
         req = Trigger.Request()
@@ -627,6 +645,13 @@ class MissionSupervisor(Node):
             self._mission_trigger_pending = False
         if self._cancel_requested or result is None or not getattr(result, 'success', True):
             return False
+        if mission == 'return_home':
+            prefix = 'Nav2 accepted run='
+            message = result.message
+            if message.startswith(prefix):
+                run = message[len(prefix):]
+                if run.isascii() and run.isdecimal():
+                    self._home_ack_id = int(run)
         self.get_logger().info(f'Da goi {svc}')
         return True
 
@@ -657,6 +682,7 @@ class MissionSupervisor(Node):
             self._mission_nav_status = {
                 'run_id': run_id,
                 'busy': data.get('busy'),
+                'result_status': data.get('result_status'),
                 'mission': mission, 'state': state,
                 'reason': str(data.get('reason') or ''),
                 'nav_mode': data.get('nav_mode'),
@@ -1111,7 +1137,13 @@ class MissionSupervisor(Node):
             if not self._pm_recovery.get('available'):
                 return self._pm_recovery.get('reason') or 'Pallet operation cannot resume'
         elif origin == PICKING and self._pm_state not in ('IDLE', 'READY', 'CARRYING'):
-            return 'No recoverable PICK operation; inspect robot'
+            # A completed, unsuccessful scan has no mechanical checkpoint.
+            # The subsequent recovery STOP changes the idle child to STOPPED.
+            if not (self._pm_state == STOPPED and self._pm_cargo is False
+                    and self._scan_retry_operation == (self._pm_session_id, self._pm_operation_id)
+                    and (self._pm_recovery or {}).get('stop_confirmed') is True
+                    and self._uncertain_child_request is None):
+                return 'No recoverable PICK operation; inspect robot'
         elif origin == DROPPING and self._pm_state not in ('CARRYING', DONE):
             return 'No recoverable DROP operation; inspect robot'
         if origin in (GOTO_PICK, PICKING) and not self._pm_cargo and not self._camera_ok():
@@ -1433,11 +1465,12 @@ class MissionSupervisor(Node):
         self._nav_goal_active = any(s.status in (1, 2, 3) for s in msg.status_list)
         self._nav_status_t = time.monotonic()
 
+    @_state_locked
     def _handle_mission_nav_result(self):
         result = self._mission_nav_status
         if not result or self._mission_nav_status_t <= self._mission_nav_consumed_t:
             return
-        if result.get('state') not in ('ABORTED', 'CANCELED', 'FAILED'):
+        if result.get('state') not in ('ABORTED', 'CANCELED', 'FAILED', 'UNKNOWN'):
             return
         if self._state not in (GOTO_PICK, GOTO_D, 'RETURN_HOME'):
             return
@@ -1447,6 +1480,20 @@ class MissionSupervisor(Node):
             return
         checkpoint = self._state
         self._mission_nav_consumed_t = self._mission_nav_status_t
+        if (checkpoint == 'RETURN_HOME' and result.get('nav_mode') == 'FREE' and self._home_ack_id is not None
+                and result.get('run_id') == self._home_ack_id and result.get('mission') == 'return_home'
+                and result['state'] == 'ABORTED' and result.get('result_status') == 6
+                and result.get('busy') is False):
+            if self._home_retry_at is not None:
+                return  # Repeated terminal status during the same backoff.
+            if self._triggered and self._home_retry_count < NAV_RETRY_LIMIT:
+                self._triggered = False
+                self._home_retry_count += 1
+                self._home_retry_at = time.monotonic() + NAV_RETRY_DELAY_S
+                self._msg = (f'HOME run={self._home_ack_id} aborted (6); '
+                             f'retry {self._home_retry_count}/{NAV_RETRY_LIMIT} after {NAV_RETRY_DELAY_S}s when stationary')
+                self.get_logger().warn(self._msg)
+                return
         self._triggered = False
         reason = result.get('reason') or result['state']
         mode = result.get('nav_mode') or 'unknown'
@@ -1669,6 +1716,10 @@ class MissionSupervisor(Node):
         return d1_missions.get(dest, '')
 
     def _start_return_home(self, why):
+        if self._state == GOTO_PICK and self._manager_busy is True:
+            self._request_owned_navigation_stop()
+        self._home_retry_count = 0
+        self._home_retry_at = self._home_ack_id = None
         incomplete = (self.p.get('run_mode') == 'single'
                       and self._cycle < int(self._mission_target_total or self.p.get('target_quantity', 1)))
         self._terminal_after_home = FAILED if incomplete else DONE
@@ -1803,7 +1854,7 @@ class MissionSupervisor(Node):
             # Truoc day chi can vao ban kinh arrive_tol_m 1s la bat dau Drop, du Nav2 van dang
             # chay -> hai nguon lenh cmd_vel va pose xuat phat Drop chua on dinh. Giong GOTO_PICK:
             # cho xe DUNG va Nav2 khong con goal active.
-            if not self._robot_stopped(now) or self._nav_goal_active is True:
+            if not self._robot_stopped(now) or self._nav_goal_active is True or self._manager_busy is True:
                 self._near_t0 = None
                 if self._robot_stopped(now) and self._nav_goal_active is True:
                     self._stuck_t0 = self._stuck_t0 or now
@@ -2004,12 +2055,25 @@ class MissionSupervisor(Node):
 
     def _do_return_home(self, now):
         if not self._triggered:
+            retry_at = self._home_retry_at
+            if retry_at is not None:
+                if now < retry_at:
+                    return
+                reason = self._home_retry_blocked(now)
+                if reason:
+                    self._set_state('RECOVERY', 'HOME retry withheld: ' + reason)
+                    self._resume_state = 'RETURN_HOME'
+                    return
+                self._home_retry_at = None
             if self._trigger_mission('return_home', self._resume_free_nav):
                 self._triggered = True
+                if retry_at is not None:
+                    self._msg = f'HOME retry {self._home_retry_count}/{NAV_RETRY_LIMIT} accepted (run={self._home_ack_id})'
+                    self.get_logger().info(self._msg)
                 self._resume_free_nav = False
                 self._active_dest = 'NODE_HOME'
                 self._near_t0 = None
-            elif now - self._t_state > 30.0:
+            elif (retry_at is not None or now - self._t_state > 30.0) and not self._cancel_requested:
                 self._set_state('RECOVERY', 'Khong goi duoc return_home')
                 self._resume_state = 'RETURN_HOME'
             return
@@ -2030,6 +2094,7 @@ class MissionSupervisor(Node):
         if math.hypot(pose[0] - dest[0], pose[1] - dest[1]) <= float(self.p['arrive_tol_m']):
             result = self._mission_nav_status or {}
             confirmed = (self._mission_nav_run_id is not None
+                         and (self._home_ack_id is None or self._mission_nav_run_id == self._home_ack_id)
                          and result.get('run_id') == self._mission_nav_run_id
                          and result.get('mission') == 'return_home'
                          and result.get('state') == 'SUCCEEDED'
@@ -2063,6 +2128,30 @@ class MissionSupervisor(Node):
                         self._set_state(DONE, f'Ve HOME xong; da dat {self._cycle} pallet len ke')
         else:
             self._near_t0 = None
+
+    def _home_retry_blocked(self, now):
+        result = self._mission_nav_status or {}
+        if (self._cancel_requested or self._stale_step()
+                or self._home_ack_id is None or self._manager_status_run_id != self._home_ack_id
+                or self._manager_status_t < self._home_goal_sent_at or now - self._manager_status_t > 5.0
+                or self._manager_busy is not False or result.get('run_id') != self._home_ack_id
+                or result.get('state') != 'ABORTED' or result.get('result_status') != 6
+                or self._nav_status_t < self._home_goal_sent_at or not self._navigation_idle(now)):
+            return 'navigation ownership changed or Nav2 is not idle'
+        if (not self._robot_stopped(now) or self._recovery_still_since is None
+                or now - self._recovery_still_since < self.p['arrive_settle_s']):
+            return 'stationary odometry not confirmed'
+        if (not self._home_pm_session or self._pm_session_id != self._home_pm_session
+                or now - self._pm_status_t > 1.5 or self._pm_cargo is not False
+                or self._pm_state not in (IDLE, DONE) or (self._pm_recovery or {}).get('checkpoint')
+                or (self._pm_recovery or {}).get('stop_pending')):
+            return 'pallet operation not clear or empty forks not confirmed'
+        if (self._route_loader is None or not self._home_route or self._route_path_loaded != self._home_route
+                or now - self._route_path_last_received > 6.0):
+            return 'HOME route missing, stale or changed'
+        if now - self._t_state >= float(self.p['goto_timeout_s']):
+            return 'HOME navigation timed out'
+        return ''
 
     def _tick(self):
         if self._state == 'STOPPING':
@@ -2140,7 +2229,7 @@ class MissionSupervisor(Node):
             return
         d = math.hypot(pose[0] - dest[0], pose[1] - dest[1])
         if d <= float(self.p['arrive_tol_m']):
-            if not self._navigation_idle(now) or not self._robot_stopped(now):
+            if self._manager_busy is True or not self._navigation_idle(now) or not self._robot_stopped(now):
                 # Position alone is insufficient. Wait for the current Nav2
                 # action to finish and for the base to stop before detection.
                 self._near_t0 = None
@@ -2256,6 +2345,11 @@ class MissionSupervisor(Node):
                 cli = self._service_client(SetBool, f'/{pm}/detect')
                 req = SetBool.Request()
                 req.data = False
+                scan_operation = None
+                if (self._pm_state == 'DETECTING' and self._pm_session_id
+                        and now - self._pm_status_t <= 1.5
+                        and self._pm_status_t >= self._detect_on_t):
+                    scan_operation = (self._pm_session_id, self._pm_operation_id)
                 res = self._call_service_result(cli, req)
                 if self._cancel_requested:
                     return
@@ -2289,7 +2383,8 @@ class MissionSupervisor(Node):
                         if unknown > 0 or compatible > 0 or unlocalized > 0:
                             self._pick_retry(
                                 'Detector thay pallet nhung chua the khoa class-compatible target '
-                                f'(unknown={unknown}, unlocalized={unlocalized}, compatible={compatible})')
+                                f'(unknown={unknown}, unlocalized={unlocalized}, compatible={compatible})',
+                                scan_operation=scan_operation)
                             return
                         self._empty_scans += 1
                     if self._empty_scans >= int(self.p['no_pallet_retries']):
@@ -2299,7 +2394,7 @@ class MissionSupervisor(Node):
                             f'{self._active_dest} khong detect duoc pallet sau '
                             f'{self._empty_scans} lan quet')
                     else:
-                        self._pick_retry(res.message)
+                        self._pick_retry(res.message, scan_operation=scan_operation)
             return
 
         # S_APPROACHING
@@ -2350,13 +2445,17 @@ class MissionSupervisor(Node):
                                    throttle_duration_sec=5.0)
             self._t_state = now
 
-    def _pick_retry(self, reason: str):
+    @_state_locked
+    def _pick_retry(self, reason: str, *, scan_operation=None):
+        if self._cancel_requested or self._stale_step():
+            return
         self._retries += 1
         self._detect_on_called = False
         self._go_called = False
         self._detector_filter_applied = False
         self._pick_phase = S_SAMPLING
         if self._retries > int(self.p['pick_retries']):
+            self._scan_retry_operation = scan_operation
             self._set_state('RECOVERY', f'Detect/approach that bai sau {self._retries} lan: {reason}')
             self._resume_state = PICKING
             return
@@ -2481,7 +2580,8 @@ class MissionSupervisor(Node):
                                     if self._state == GOTO_PICK and self._triggered else []),
             'aruco_detection_enabled': bool(getattr(self, '_aruco_gate_effective', False)),
             'handling_status': self._handling_status(),
-            'msg': self._msg,
+            'msg': (self._mission_nav_status['reason'] if self._state in (GOTO_PICK, GOTO_D)
+                    and (self._mission_nav_status or {}).get('state') == 'RETRYING' else self._msg),
             'progress_percent': progress_percent,
             'progress_phase': progress_phase,
             'state_elapsed_s': round(now - self._t_state, 1),

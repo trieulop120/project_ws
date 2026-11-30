@@ -95,7 +95,10 @@ class ESP32Bridge(Node):
         self.curr_em3 = 0
         self.curr_gz = 0.0
         self.curr_battery_percent = 0.0
-        self.curr_dist_cm = -1.0   # -1.0 = khong co du lieu / khong co echo
+        self._sonar_id = None
+        self._legacy_range = None
+        self._legacy_packet_ms = None
+        self._legacy_publish_t = 0.0
         self.curr_shelf = None          # [1,0,0,0] hoac None neu NAN
         self.last_pkt_time = 0.0        # time.monotonic() cua PKT hop le gan nhat
         self.last_shelf_pub = 0.0
@@ -467,22 +470,18 @@ class ESP32Bridge(Node):
 
             battery_percent = float(p[6])
 
-            # PKT mac dinh:
-            #   8 truong: PKT,el,er,em3,gz,dist_cm,batt,timestamp (firmware cu)
-            #   9 truong: PKT,el,er,em3,gz,dist_cm,batt,timestamp,shelf
-            # Cac truong khac (tog_yaw/tog_acc/tog_dist) lam lech index -> bo qua dist va ke.
+            # The extended firmware appends boot ID and physical sonar sample
+            # sequence after shelf. Older controllers have no ping identifier.
+            dist_cm = None
             shelf = None
-            if len(p) in (8, 9):
-                dist_cm = float(p[5])
-                if len(p) == 9:
+            if len(p) in (8, 9, 11):
+                if len(p) >= 9:
                     shelf = self._parse_shelf(p[8])
-            else:
-                dist_cm = -1.0
-                if not self._warned_pkt_len:
-                    self._warned_pkt_len = True
-                    self.get_logger().warn(
-                        f'PKT co {len(p)} truong (mong doi 8 hoac 9): bo qua khoang cach '
-                        'sieu am va trang thai ke. Kiem tra tog_yaw/tog_acc/tog_dist tren firmware.')
+                if len(p) == 8 or shelf is not None or p[8].strip().upper() == 'NAN':
+                    dist_cm = float(p[5])
+            elif not self._warned_pkt_len:
+                self._warned_pkt_len = True
+                self.get_logger().warn(f'Unsupported PKT length {len(p)}; check ESP32 telemetry format')
 
             with self.data_lock:
                 self.curr_el = el
@@ -490,11 +489,49 @@ class ESP32Bridge(Node):
                 self.curr_em3 = em3
                 self.curr_gz = gz
                 self.curr_battery_percent = battery_percent
-                self.curr_dist_cm = dist_cm
                 self.curr_shelf = shelf
                 self.last_pkt_time = time.monotonic()
+            if dist_cm is not None:
+                self._publish_sonar_packet(p, dist_cm)
         except Exception:
             pass
+
+    def _publish_sonar_packet(self, fields, cm):
+        packet_ms = int(fields[7])
+        if not 0 <= packet_ms <= 0xffffffff:
+            return
+        if len(fields) == 11:
+            boot, seq = int(fields[9]), int(fields[10])
+            if not (0 <= boot <= 0xffffffff and 0 <= seq <= 0xffffffff):
+                return
+            if self._sonar_id is not None and boot == self._sonar_id[0]:
+                delta = (seq - self._sonar_id[1]) & 0xffffffff
+                if delta == 0 or delta >= 0x80000000:
+                    return
+            self._sonar_id = (boot, seq)
+            self._legacy_packet_ms = None
+        else:
+            # Legacy telemetry repeats each ping between 60 ms acquisitions.
+            # Forward changes immediately, pace identical values by both MCU
+            # and host time so a serial burst cannot manufacture confirmations.
+            now = time.monotonic()
+            if self._legacy_packet_ms is not None:
+                elapsed_ms = (packet_ms - self._legacy_packet_ms) & 0xffffffff
+                if elapsed_ms == 0 or (cm == self._legacy_range and
+                        (elapsed_ms < 80 or now - self._legacy_publish_t < 0.08)):
+                    return
+            self._legacy_packet_ms, self._legacy_range = packet_ms, cm
+            self._legacy_publish_t = now
+            self._sonar_id = None
+
+        rng = Range()
+        rng.header.stamp = self.get_clock().now().to_msg()
+        rng.header.frame_id = self.us_frame
+        rng.radiation_type = Range.ULTRASOUND
+        rng.field_of_view = self.us_fov
+        rng.min_range, rng.max_range = self.us_min, self.us_max
+        rng.range = math.inf if cm == -1.0 else cm / 100.0
+        self.pub_ultrasonic.publish(rng)
 
     def _publish_shelf(self, shelf, last_pkt):
         now_m = time.monotonic()
@@ -539,7 +576,6 @@ class ESP32Bridge(Node):
             em3 = self.curr_em3
             gz = self.curr_gz
             battery_percent = self.curr_battery_percent
-            dist_cm = self.curr_dist_cm
             shelf = self.curr_shelf
             last_pkt = self.last_pkt_time
         self._publish_shelf(shelf, last_pkt)
@@ -629,21 +665,6 @@ class ESP32Bridge(Node):
         battery.header.frame_id = 'base_link'
         battery.percentage = battery_percent
         self.pub_battery.publish(battery)
-
-        # 4b. Publish Ultrasonic Range (HC-SR04)
-        # REP-117: khong co echo trong tam do -> +inf (GUI hien 'khong co echo')
-        rng = Range()
-        rng.header.stamp = now
-        rng.header.frame_id = self.us_frame
-        rng.radiation_type = Range.ULTRASOUND
-        rng.field_of_view = self.us_fov
-        rng.min_range = self.us_min
-        rng.max_range = self.us_max
-        if math.isnan(dist_cm) or dist_cm < 0.0:
-            rng.range = math.inf
-        else:
-            rng.range = dist_cm / 100.0   # cm -> m
-        self.pub_ultrasonic.publish(rng)
 
         # 5. TF Broadcaster
         if self.publish_tf and self.tf_broadcaster:

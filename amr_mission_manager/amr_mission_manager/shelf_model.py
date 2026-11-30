@@ -260,20 +260,25 @@ class ShelfModel:
 
         px, py, pz, pyaw = map(float, pallet_pose[:4])
         fx, fy, fyaw = map(float, shelf_front_pose[:3])
+        if not all(math.isfinite(v) for v in (px, py, pz, pyaw, fx, fy, fyaw)):
+            return False, f'{slot.id}: non-finite pallet or rack pose'
         dx, dy = px - fx, py - fy
         c, s = math.cos(fyaw), math.sin(fyaw)
         local_x = c * dx + s * dy
         local_y = -s * dx + c * dy
         expected_y = self._slot_local_y(slot)
         cfg = self.retrieval
-        if not (float(cfg.get('normal_min_m', 0.0)) <= local_x <=
-                float(cfg.get('normal_max_m', 0.90))):
-            return False, f'{slot.id}: pallet outside rack depth window'
+        depth_min = float(cfg.get('normal_min_m', 0.0))
+        depth_max = float(cfg.get('normal_max_m', 0.90))
+        if not depth_min <= local_x <= depth_max:
+            return False, (f'{slot.id}: pallet outside rack depth window '
+                           f'(x={local_x:.3f} m, expected {depth_min:.3f}–{depth_max:.3f} m)')
         if abs(local_y - expected_y) > float(cfg.get('lateral_tolerance_m', 0.24)):
-            return False, f'{slot.id}: pallet does not align with selected column'
+            return False, f'{slot.id}: pallet does not align with selected column (dy={local_y - expected_y:+.3f} m)'
         if abs(pz - expected_z) > float(cfg.get('height_tolerance_m', 0.14)):
-            return False, f'{slot.id}: pallet height does not match selected level'
+            return False, (f'{slot.id}: pallet height does not match selected level '
+                           f'(z={pz:.3f} m, expected {expected_z:.3f} m)')
         yaw_error = math.atan2(math.sin(pyaw - fyaw), math.cos(pyaw - fyaw))
         if abs(math.degrees(yaw_error)) > float(cfg.get('yaw_tolerance_deg', 25.0)):
-            return False, f'{slot.id}: pallet yaw does not align with shelf'
+            return False, f'{slot.id}: pallet yaw does not align with shelf (dyaw={math.degrees(yaw_error):+.1f}°)'
         return True, ''

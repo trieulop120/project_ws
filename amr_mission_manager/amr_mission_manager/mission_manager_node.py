@@ -29,13 +29,16 @@ Author: AMR System
 """
 
 import json
+import math
 import os
 import threading
 import time
 import xml.etree.ElementTree as ET
 
 import rclpy
-from action_msgs.msg import GoalStatus
+from action_msgs.msg import GoalStatus, GoalStatusArray
+from nav_msgs.msg import Odometry
+from amr_mission_manager.nav_retry import NAV_RETRY_DELAY_S, NAV_RETRY_LIMIT
 from rclpy.node import Node
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.action import ActionClient
@@ -43,7 +46,7 @@ from rclpy.executors import SingleThreadedExecutor, MultiThreadedExecutor
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import ComputeRoute, NavigateToPose
 from std_msgs.msg import String
-from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, qos_profile_sensor_data
 from std_srvs.srv import Empty, Trigger
 
 
@@ -256,6 +259,12 @@ class MissionManager(Node):
         self._mission_lock = threading.RLock()
         self._nav_context = None
         self._run_serial = 0
+        self._nav_active = None
+        self._stopped_odom_at = None
+        self.create_subscription(GoalStatusArray, 'navigate_to_pose/_action/status',
+                                 self._on_nav_status, 10)
+        self.create_subscription(Odometry, '/odometry/filtered', self._on_odom, qos_profile_sensor_data)
+        self.create_timer(0.1, self._retry_navigation)
 
         if not self._nav_client.wait_for_server(timeout_sec=5.0):
             self.get_logger().warn('NavigateToPose server not ready')
@@ -326,7 +335,7 @@ class MissionManager(Node):
                 return None
             self._run_serial += 1
             ctx = {'mission': mission, 'id': self._run_serial, 'valid': True,
-                   'send': None, 'handle': None}
+                   'send': None, 'handle': None, 'retry_at': None, 'retries': 0}
             self._nav_context = ctx
             self._active_mission = mission
             self._publish_status(mission, 'PENDING', 'Preparing owned navigation request', ctx)
@@ -337,6 +346,11 @@ class MissionManager(Node):
             ctx = self._nav_context
             if ctx:
                 ctx['valid'] = False
+                if ctx['retry_at'] is not None:
+                    self._nav_context = None
+                    self._publish_status(ctx['mission'], 'CANCELED', 'STOP during navigation retry delay', ctx)
+                    res.success, res.message = True, 'Pending navigation retry canceled'
+                    return res
                 if ctx['handle'] is not None:
                     ctx['handle'].cancel_goal_async()
             self._publish_status(self._active_mission or '', 'STOPPING' if ctx else 'CANCELED',
@@ -346,14 +360,15 @@ class MissionManager(Node):
 
     def _run_reserved(self, mission, wait_for_accept, force_free=False):
         if mission not in MISSION_BT_MAP:
-            return False
+            return None
         ctx = self._reserve_mission(mission)
         if ctx is None:
-            return False
+            return None
         try:
             start, destination, bt = MISSION_BT_MAP[mission]
-            return self._execute_mission(mission, start, destination, bt,
-                                         wait_for_accept=wait_for_accept, force_free=force_free, ctx=ctx)
+            accepted = self._execute_mission(mission, start, destination, bt,
+                                             wait_for_accept=wait_for_accept, force_free=force_free, ctx=ctx)
+            return ctx['id'] if accepted else None
         finally:
             with self._mission_lock:
                 if self._nav_context is ctx and ctx['send'] is None:
@@ -366,9 +381,10 @@ class MissionManager(Node):
         return response
 
     def _on_mission_ack(self, request, response, mission_name: str, force_free: bool = False):
-        accepted = self._run_reserved(mission_name, True, force_free)
-        response.success = bool(accepted)
-        response.message = 'Nav2 accepted NavigateToPose goal' if accepted else 'Nav2 goal rejected, canceled or previous navigation still pending'
+        run_id = self._run_reserved(mission_name, True, force_free)
+        response.success = run_id is not None
+        response.message = (f'Nav2 accepted run={run_id}' if response.success else
+                            'Nav2 goal rejected, canceled or previous navigation still pending')
         return response
 
     def _execute_mission(self, mission_name: str, start_node: str,
@@ -562,6 +578,9 @@ class MissionManager(Node):
         with self._mission_lock:
             if ctx is None or self._nav_context is not ctx or not ctx['valid']:
                 return False
+            # Acknowledged HOME has its own cargo/stop checks in the coordinator.
+            ctx.update(goal=goal, route=self._route_path_loaded, node=node_name,
+                       retry_limit=0 if use_home_pose and wait_for_accept else NAV_RETRY_LIMIT)
             send_future = self._nav_client.send_goal_async(goal, feedback_callback=lambda _: None)
             ctx['send'] = send_future
         accepted_event = threading.Event() if wait_for_accept else None
@@ -602,12 +621,13 @@ class MissionManager(Node):
                 handle.cancel_goal_async()
             else:
                 self._publish_status(ctx['mission'], 'EXECUTING', 'Navigation executing', ctx)
+            ctx['result'] = result
             result.add_done_callback(lambda done: self._on_complete(done, node_name, ctx))
             return valid
 
     def _on_complete(self, future, node_name, ctx):
         with self._mission_lock:
-            if self._nav_context is not ctx:
+            if self._nav_context is not ctx or future is not ctx.get('result'):
                 return
             try:
                 status = future.result().status
@@ -617,6 +637,14 @@ class MissionManager(Node):
                 return
             if status not in (4, 5, 6):
                 self._publish_status(ctx['mission'], 'UNKNOWN', f'Nonterminal navigation result status={status}', ctx)
+                return
+            ctx['handle'] = ctx['result'] = None
+            if status == GoalStatus.STATUS_ABORTED and ctx['valid'] and ctx['retries'] < ctx['retry_limit']:
+                ctx['retries'] += 1
+                ctx['retry_at'] = time.monotonic() + NAV_RETRY_DELAY_S
+                reason = f'Nav2 aborted (6), retry {ctx["retries"]}/{NAV_RETRY_LIMIT} in {NAV_RETRY_DELAY_S}s'
+                self.get_logger().warn(reason)
+                self._publish_status(ctx['mission'], 'RETRYING', reason, ctx)
                 return
             self._nav_context = None
             self.get_logger().info(f'Navigation terminal run={ctx["id"]} status={status} stop_requested={not ctx["valid"]}')
@@ -628,9 +656,41 @@ class MissionManager(Node):
                 state = 'CANCELED'
             else:
                 state = 'ABORTED'
-            self._publish_status(ctx['mission'], state, f'Navigation result status={status}', ctx)
+            self._publish_status(ctx['mission'], state, f'Navigation result status={status}', ctx,
+                                 result_status=status)
 
-    def _publish_status(self, mission_name, state: str, reason: str = '', ctx=None):
+    def _on_nav_status(self, msg):
+        self._nav_active = any(s.status in (1, 2, 3) for s in msg.status_list)
+
+    def _on_odom(self, msg):
+        v = msg.twist.twist
+        stopped = math.hypot(v.linear.x, v.linear.y) <= 0.02 and abs(v.angular.z) <= 0.04
+        self._stopped_odom_at = time.monotonic() if stopped else None
+
+    def _retry_navigation(self):
+        with self._mission_lock:
+            ctx = self._nav_context
+            now = time.monotonic()
+            if ctx is None or ctx['retry_at'] is None or now < ctx['retry_at']:
+                return
+            ctx['retry_at'] = None
+            if (not ctx['valid'] or self._nav_active is not False or self._stopped_odom_at is None
+                    or now - self._stopped_odom_at > 0.5 or self._loader is None
+                    or self._route_path_loaded != ctx['route'] or not self._nav_client.server_is_ready()):
+                self._nav_context = None
+                self._publish_status(ctx['mission'], 'ABORTED', 'Navigation retry blocked: check ownership, stop and route', ctx)
+                return
+            goal = ctx['goal']
+            goal.pose.header.stamp = self.get_clock().now().to_msg()
+            try:
+                future = self._nav_client.send_goal_async(goal, feedback_callback=lambda _: None)
+            except Exception as exc:
+                self._publish_status(ctx['mission'], 'UNKNOWN', f'Retry goal send unconfirmed: {exc}', ctx)
+                return
+            ctx['send'] = future
+            future.add_done_callback(lambda done: self._on_goal_sent(done, ctx['node'], ctx))
+
+    def _publish_status(self, mission_name, state: str, reason: str = '', ctx=None, result_status=None):
         """Publish trang thai JSON cho LLM tren /mission/status."""
         payload = {
             "busy": self._nav_context is not None,
@@ -642,6 +702,8 @@ class MissionManager(Node):
             'route_reason': self._route_reason,
             'timestamp': time.time(),
         }
+        if result_status is not None:
+            payload['result_status'] = result_status
         try:
             m = String()
             m.data = json.dumps(payload, ensure_ascii=False)

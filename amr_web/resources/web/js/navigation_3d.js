@@ -94,7 +94,6 @@
         if (!displayedMapId || !mapFrame) {
             viewer.setRobotPose(null);
             updatePoseReadout(transportConnected ? 'Waiting for map' : 'Disconnected');
-            syncPointCloudStream();
             return;
         }
         const age = performance.now() - lastPoseArrival;
@@ -107,12 +106,10 @@
             updatePoseReadout('Live');
         } else {
             viewer.setRobotPose(null);
-            viewer.clearPointCloud();
             const label = !transportConnected ? 'Disconnected' :
                 (lastPose && (age >= POSE_TIMEOUT_MS || lastPose.stale === true)) ? 'Stale' : 'Waiting for pose';
             updatePoseReadout(label);
         }
-        syncPointCloudStream();
     }
 
     function onPoseMessage(pose) {
@@ -164,8 +161,9 @@
     }
 
     function syncPointCloudStream() {
-        const wanted = Boolean(mode === '3d' && canDisplay() &&
-            displayedMapId === window.selectedNavMap && hasLiveMapPose(viewer?.getMapSummary()?.frame_id));
+        // The bridge has already transformed each cloud at its own timestamp.
+        const wanted = Boolean(transportConnected && mode === '3d' && canDisplay() &&
+            displayedMapId && displayedMapId === window.selectedNavMap);
         if (wanted === cloudRequested) return;
         if (window.sendCommand?.({command: 'point_cloud_stream', enabled: wanted})) {
             cloudRequested = wanted;
@@ -218,6 +216,7 @@
                 if (!sceneManager.commit(map)) {
                     displayedMapId = null;
                     setStatus(`Loading map "${mapId}"...`);
+                    syncPointCloudStream();
                     refreshRobotPose();
                     return;
                 }
@@ -237,6 +236,7 @@
                 console.warn('3D map data rejected:', error);
             }
         }
+        syncPointCloudStream();
         refreshRobotPose();
     }
 
@@ -303,7 +303,7 @@
         try {
             if (!viewer) {
                 const [{createViewer}, {createSceneManager}, {createRouteMarkerFeed}] = await Promise.all([
-                    import('/js/three_viewer.js?v=3.9.0'),
+                    import('/js/three_viewer.js?v=3.10.2'),
                     import('/js/scene_manager.js?v=1.3.0'),
                     import('/js/route_marker_feed.js?v=1.1.0'),
                 ]);
@@ -445,8 +445,8 @@
             }
         },
         onPointCloud: message => {
-            if (cloudRequested && displayedMapId && displayedMapId === window.selectedNavMap &&
-                    mode === '3d' && canDisplay() && hasLiveMapPose(message?.frame_id)) {
+            if (transportConnected && cloudRequested && displayedMapId && mode === '3d' && canDisplay() &&
+                    displayedMapId === window.selectedNavMap && message?.map_id === displayedMapId) {
                 viewer?.setPointCloud(message);
             }
         },

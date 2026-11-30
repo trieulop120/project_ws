@@ -1,10 +1,10 @@
 import * as THREE from 'three';
-import {createCloudTracker} from './cloud_obstacles.js?v=1.2.0';
+import {createCloudTracker} from './cloud_obstacles.js?v=1.3.1';
 
 export function createPointCloudLayer(scene, resolve, options) {
     const tracker = createCloudTracker(options);
     const geometry = new THREE.BoxGeometry(1, 1, 1);
-    const material = new THREE.MeshLambertMaterial({color: 0x5b6b73});
+    const material = new THREE.MeshLambertMaterial({color: 0xef4444, emissive: 0xef4444, emissiveIntensity: 0.25});
     const meshes = new Map();
     let observed = [];
     let visibleBoxes = [];
@@ -42,6 +42,12 @@ export function createPointCloudLayer(scene, resolve, options) {
         refresh();
     }
 
+    function setCoverage(covered) {
+        tracker.setCoverage(covered);
+        observed = tracker.tick(performance.now()) ?? observed;
+        refresh();
+    }
+
     function clear() {
         tracker.clear();
         observed = [];
@@ -54,5 +60,5 @@ export function createPointCloudLayer(scene, resolve, options) {
         material.dispose();
     }
 
-    return {update, tick, refresh, clear, dispose, getVisibleBoxes: () => visibleBoxes};
+    return {update, tick, refresh, setCoverage, clear, dispose, getVisibleBoxes: () => visibleBoxes};
 }

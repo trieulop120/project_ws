@@ -93,9 +93,11 @@ except ImportError:  # chay theo tung file (python3 llm_command_node.py)
 try:
     from .robot_queries import (answer_query, build_context, classify_query,
                                 nav_failure, reported_reason, resolve_reference)
+    from .verbalizer import Verbalizer, has_safety_guidance
 except ImportError:
     from amr_llm.robot_queries import (answer_query, build_context, classify_query,
                                 nav_failure, reported_reason, resolve_reference)
+    from amr_llm.verbalizer import Verbalizer, has_safety_guidance
 
 
 try:
@@ -116,6 +118,7 @@ class LLMCommandNode(ManualRecovery, Node):
         d = self.declare_parameter
         d("backends", ["gemini", "groq"])
         d("llm_timeout_s", 25.0)
+        d("verbalizer_enabled", True)
         d("dry_run", False)
         d("require_confirm", True)
         d("confirm_timeout_s", 30.0)
@@ -195,6 +198,7 @@ class LLMCommandNode(ManualRecovery, Node):
         self._battery_percent = None
         self._battery_t = 0.0
         self._subjects = OrderedDict()
+        self._verbalizer = Verbalizer(self.get_logger().debug)
         self._clarify_ctx = None
         self._sup_state = None
         self._sup_state_t = 0.0
@@ -746,9 +750,15 @@ class LLMCommandNode(ManualRecovery, Node):
         self._status("stopped", msg=f"{why} (mission={state or 'unknown'})")
 
     def _answer(self, topics, text, language, conversation):
+        verbalizer = getattr(self, '_verbalizer', None)
+        enabled = verbalizer is not None and self.get_parameter('verbalizer_enabled').value
         with self._lock:
-            topics, slots = resolve_reference(topics, text, self._subjects.pop(conversation, None))
-            self._subjects[conversation] = (tuple(topics), slots)
+            previous = self._subjects.pop(conversation, ((), (), ()))
+            topics, slots = resolve_reference(topics, text, previous[:2])
+            remember_questions = enabled and bool(conversation)
+            history = previous[2] if remember_questions else ()
+            self._subjects[conversation] = (tuple(topics), slots,
+                                            (*history, text)[-2:] if remember_questions else ())
             if len(self._subjects) > 128:
                 self._subjects.popitem(last=False)
         context = self._mission_context()
@@ -759,9 +769,25 @@ class LLMCommandNode(ManualRecovery, Node):
                 context['local_action'] = (f'The robot is {task}.' if language == 'en' else f'Xe đang {task}.')
         if 'resume' in topics and self._manual_checkpoint and self._manual_checkpoint.get('paused_at') is not None:
             context['manual_resume_reason'] = self._manual_resume_blocked()
-        self._status("answer", msg=answer_query(topics, context, text, language, slots),
-                     observational=True, conversation_id=conversation, topics=topics, language=language,
-                     facts=context)
+        facts = answer_query(topics, context, text, language, slots)
+
+        def publish(reply):
+            if enabled and not self.get_parameter('verbalizer_enabled').value:
+                reply = facts
+            self._status("answer", msg=reply, observational=True, conversation_id=conversation,
+                         topics=topics, language=language, facts=context)
+
+        if not enabled or not facts.strip() or facts.rstrip().endswith('?') or has_safety_guidance(facts):
+            publish(facts)
+            return
+        required_terms = ()
+        if 'llm_model' in topics:
+            info = context['llm']
+            model = info['last_success'] or next(iter(info['configured']), None)
+            if model:
+                required_terms = (model['model'],)
+        verbalizer.submit(text, facts, self._call_verbalizer, publish, history=history,
+                          required_terms=required_terms)
 
     def _worker(self, text, language="auto", conversation=""):
         en = self._is_en(language)
@@ -1157,46 +1183,75 @@ class LLMCommandNode(ManualRecovery, Node):
     def _post_backend(self, name, cfg, url, body, headers=None):
         timeout = (5.0, float(self.get_parameter("llm_timeout_s").value))
         for attempt in range(2):
-            started = time.monotonic()
             try:
-                response = requests.post(url, json=body, headers=headers or {}, timeout=timeout)
-                elapsed = time.monotonic() - started
-                if response.status_code >= 400:
-                    response.raise_for_status()
-                return response
+                return self._request_backend(url, body, headers or {}, timeout)
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
                 if attempt == 1:
                     raise
                 time.sleep(0.5)
 
+    @staticmethod
+    def _request_backend(url, body, headers, timeout):
+        response = requests.post(url, json=body, headers=headers, timeout=timeout)
+        if response.status_code >= 400:
+            response.raise_for_status()
+        return response
+
     def _call_gemini(self, cfg, system, text):
-        key = os.environ.get(cfg["key_env"], "")
-        if not key:
-            raise RuntimeError(f"Thiếu biến môi trường {cfg['key_env']}")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{cfg['model']}:generateContent"
-        body = {
-            "system_instruction": {"parts": [{"text": system}]},
-            "contents": [{"role": "user", "parts": [{"text": text}]}],
-            "generationConfig": {"temperature": 0, "maxOutputTokens": 2048,
-                                 "thinkingConfig": {"thinkingLevel": "MINIMAL"},
-                                 "responseMimeType": "application/json"},
-        }
-        r = self._post_backend("gemini", cfg, url, body, headers={"x-goog-api-key": key})
-        return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        return self._generate_backend_text('gemini', cfg, system, text)
 
     def _call_openai(self, name, cfg, system, text):
+        return self._generate_backend_text(name, cfg, system, text)
+
+    def _call_verbalizer(self, system, user, timeout):
+        if not self.get_parameter('verbalizer_enabled').value:
+            raise RuntimeError('Verbalizer disabled before request')
+        priority = {'gemini': 0, 'ollama': 1, 'groq': 2}
+        names = sorted(self.get_parameter('backends').value, key=lambda name: priority.get(name, 3))
+        for name in names:
+            cfg = BACKENDS.get(name)
+            if cfg and (not cfg['key_env'] or os.environ.get(cfg['key_env'])):
+                return self._generate_backend_text(name, cfg, system, user, verbalizer_timeout=timeout)
+        raise RuntimeError('No available verbalizer backend')
+
+    def _generate_backend_text(self, name, cfg, system, text, *, verbalizer_timeout=None):
+        paraphrase = verbalizer_timeout is not None
+        gemini = name == 'gemini'
         headers = {}
-        if cfg["key_env"]:
-            key = os.environ.get(cfg["key_env"], "")
+        if cfg['key_env']:
+            key = os.environ.get(cfg['key_env'], '')
             if not key:
                 raise RuntimeError(f"Thiếu biến môi trường {cfg['key_env']}")
-            headers["Authorization"] = f"Bearer {key}"
-        body = {"model": cfg["model"], "temperature": 0,
-                "response_format": {"type": "json_object"},
-                "messages": [{"role": "system", "content": system},
-                             {"role": "user", "content": text}]}
-        r = self._post_backend(name, cfg, cfg["base_url"] + "/chat/completions", body, headers=headers)
-        return r.json()["choices"][0]["message"]["content"]
+            headers = {'x-goog-api-key': key} if gemini else {'Authorization': f'Bearer {key}'}
+        if gemini:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{cfg['model']}:generateContent"
+            body = {
+                'system_instruction': {'parts': [{'text': system}]},
+                'contents': [{'role': 'user', 'parts': [{'text': text}]}],
+                'generationConfig': {'temperature': 0, 'maxOutputTokens': 256 if paraphrase else 2048,
+                                     'thinkingConfig': {'thinkingLevel': 'MINIMAL'},
+                                     'responseMimeType': 'text/plain' if paraphrase else 'application/json'},
+            }
+        else:
+            url = cfg['base_url'] + '/chat/completions'
+            body = {'model': cfg['model'], 'temperature': 0,
+                    'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': text}]}
+            if paraphrase:
+                body['max_tokens'] = 256
+            else:
+                body['response_format'] = {'type': 'json_object'}
+        if paraphrase:
+            timeout = min(1.0, verbalizer_timeout), verbalizer_timeout
+            try:
+                response = self._request_backend(url, body, headers, timeout)
+            except requests.exceptions.Timeout:
+                raise TimeoutError() from None
+        else:
+            response = self._post_backend(name, cfg, url, body, headers=headers)
+        payload = response.json()
+        if gemini:
+            return payload['candidates'][0]['content']['parts'][0]['text']
+        return payload['choices'][0]['message']['content']
 
     def _on_battery(self, msg):
         value = float(msg.percentage)

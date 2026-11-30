@@ -118,9 +118,7 @@ class PalletRecovery:
         self._handoff_t0 = None
         self._set_state('NAVIGATING', 'Resuming saved DROP staging goal')
         try:
-            future = self._nav.send_goal_async(self._staging_goal())
-            self._nav_pending = future
-            future.add_done_callback(lambda future: self._on_drop_goal_sent(future, ctx))
+            self._start_nav_leg(self._staging_goal(), lambda f: self._on_drop_goal_sent(f, ctx))
         except Exception as exc:
             return False, str(exc)
         return True, 'DROP staging resumed'
@@ -190,7 +188,7 @@ class PalletRecovery:
                 return 'Missing frozen insertion line'
             if self._ctl.insertion_only and self._ctl.phase in self._ctl.ALIGN_PHASES:
                 return 'Raised forks cannot resume a rotation or side-step'
-            if self._ctl.phase in ('GATE', 'LOCK') and now - self._us_t > self.p['range_stale_s']:
+            if self._ctl.phase in ('GATE', 'LOCK') and not self._insertion_range_fresh(now):
                 return 'Fresh ultrasonic readings are required at the insertion gate'
             if (self._mode == 'drop' and self._ctl.insertion_only
                     and self._ctl.phase == 'GATE'):
@@ -255,7 +253,7 @@ class PalletRecovery:
                 if value is not None:
                     setattr(self, attr, value + pause)
         self._phase_shown = None
-        self._us_count = 0  # confirmation must use samples from the resumed operation
+        self._reset_insertion_samples(keep_contact_stop=True)
         self._resume_operation_id = cp['operation_id']
         self._checkpoint = None
         state = cp['state']

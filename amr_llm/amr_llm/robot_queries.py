@@ -86,10 +86,12 @@ def classify_query(text, *, plan_reply=False):
         return None
     # Static project questions also work without telemetry or an LLM API.
     # Keep them after the motion guards so mixed requests still need planning.
+    if phrase == 'ban' and '?' in t:
+        return ['identity']
     profile_patterns = {
         'llm_model': r'\b(?:mo hinh|model|backend|gemini|groq|ollama|chatgpt|llama|qwen)\b',
         'llm_workflow': r'\b(?:(?:ban|tro ly|llm|ai) (?:hoat dong|xu ly|hieu lenh|lam viec)|cach (?:ban|tro ly|llm) (?:hoat dong|xu ly|lam viec)|quy trinh (?:xu ly|llm)|how (?:do you|does (?:the assistant|the llm)) work)\b',
-        'identity': r'\b(?:(?:ban|cau|may|em|tro ly|robot|xe) (?:la ai|ten (?:la )?gi)|ten (?:cua )?(?:ban|tro ly|robot|xe) (?:la )?gi|who (?:are you|is the assistant)|what is your name|introduce yourself|gioi thieu (?:ve )?(?:ban than|chinh ban))\b',
+        'identity': r'\b(?:(?:ban|cau|may|em|tro ly|robot|xe) (?:la (?:ai|gi)|ten (?:la )?gi)|ten (?:cua )?(?:ban|tro ly|robot|xe) (?:la )?gi|who (?:are you|is the assistant)|what (?:are you|is your name)|introduce yourself|gioi thieu (?:ve )?(?:ban than|chinh ban))\b',
         'creators': r'\b(?:ai (?:da )?(?:tao ra|lam ra|che tao|phat trien|thiet ke|thuc hien|lap trinh)|nguoi (?:tao ra|che tao|phat trien|thuc hien)|(?:tao ra|phat trien|lap trinh) boi ai|(?:nhom|sinh vien) (?:nao|thuc hien|phat trien)|truong ngoc trieu|pham le thien vu|who (?:created|made|built|developed|designed)|creators?|developers?|project team)\b',
         'advisor': r'\b(?:giao vien huong dan|giang vien huong dan|thay huong dan|nguoi huong dan|duong minh thien|supervisor|advisor|who (?:supervises|supervised))\b',
         'project': r'\b(?:do an|de tai|gioi thieu (?:ve )?(?:xe|robot)|amr la gi|amr nghia la gi|muc (?:dich|tieu)|ung dung|project|what (?:is an amr|does amr mean|is this robot for))\b',

@@ -149,6 +149,7 @@
     const btnCamDepth = document.getElementById('btnCamDepth');
     const btnCamDetect = document.getElementById('btnCamDetect');
     const btnNavToggleCam = document.getElementById('btnNavToggleCam');
+    const navCameraFeed = document.getElementById('navCameraFeed');
 
     // Cargo card elements (populated from /pallet_mission/status)
     const navCargoStatus = document.getElementById('navCargoStatus');
@@ -156,6 +157,7 @@
 
     // Camera state
     let cameraMode = 'off'; // 'off', 'rgb', 'depth', 'detect'
+    let cameraFrameTimeout;
 
     // Nav viewport
     const navViewport = document.getElementById('navMapViewport');
@@ -1923,23 +1925,53 @@
     // Camera Feed Handler
     // ============================================
 
-    window.updateCameraFeed = function(data) {
-        if (cameraMode === 'off' || !data) return;
-
-        // Kiểm tra đúng trường cam_mode và data như backend gửi
-        if (data.cam_mode !== cameraMode) return;
-
-        const navCameraFeed = document.getElementById('navCameraFeed');
+    function showCameraStatus(message) {
+        window.clearTimeout(cameraFrameTimeout);
         if (!navCameraFeed) return;
+        const status = document.createElement('span');
+        status.className = 'muted';
+        status.style.fontSize = '0.75rem';
+        status.textContent = message;
+        navCameraFeed.replaceChildren(status);
+    }
+
+    function watchCameraFrames() {
+        window.clearTimeout(cameraFrameTimeout);
+        cameraFrameTimeout = window.setTimeout(() => {
+            showCameraStatus(cameraMode === 'detect' ? 'Detection feed unavailable' : 'Camera feed unavailable');
+        }, 3000);
+    }
+
+    function requestCameraFrames() {
+        const sent = window.sendCommand?.({command: 'start_camera', mode: cameraMode});
+        if (!sent) {
+            showCameraStatus('WebSocket disconnected');
+            return;
+        }
+        showCameraStatus(cameraMode === 'detect'
+            ? 'Waiting for detection frames…' : `Connecting to ${cameraMode.toUpperCase()}…`);
+        watchCameraFrames();
+    }
+
+    window.updateCameraFeed = function(data) {
+        if (!navCameraFeed || cameraMode === 'off' || data?.cam_mode !== cameraMode ||
+                typeof data.data !== 'string' || !data.data) return;
+
+        if (cameraMode === 'detect' && Number.isInteger(data.width) && data.width > 0 &&
+                Number.isInteger(data.height) && data.height > 0) {
+            navCameraFeed.style.aspectRatio = `${data.width} / ${data.height}`;
+        }
 
         let img = navCameraFeed.querySelector('img');
         if (!img) {
-            navCameraFeed.innerHTML = '';
             img = document.createElement('img');
-            img.style.cssText = 'width: 100%; height: 100%; object-fit: cover;';
-            navCameraFeed.appendChild(img);
+            img.style.cssText = 'width: 100%; height: 100%;';
+            img.style.objectFit = cameraMode === 'detect' ? 'contain' : 'cover';
+            img.alt = cameraMode === 'detect' ? 'Pallet detection' : `${cameraMode.toUpperCase()} camera`;
+            navCameraFeed.replaceChildren(img);
         }
         img.src = 'data:image/jpeg;base64,' + data.data;
+        watchCameraFrames();
     };
 
     // ============================================
@@ -2218,26 +2250,12 @@
         if (btnCamDetect) btnCamDetect.classList.toggle('active', mode === 'detect');
         if (btnNavToggleCam) btnNavToggleCam.classList.toggle('active', mode === 'off');
 
-        // Send command to backend - sử dụng start_camera/stop_camera như Documents
-        if (typeof sendCommand === 'function') {
-            if (mode === 'off') {
-                sendCommand({ command: 'stop_camera' });
-            } else {
-                sendCommand({ command: 'start_camera', mode: mode });
-            }
-        }
-
-        // Update camera feed display
-        const navCameraFeed = document.getElementById('navCameraFeed');
-        if (navCameraFeed) {
-            if (mode === 'off') {
-                navCameraFeed.innerHTML = '<span class="muted" style="font-size: 0.75rem;">Camera Offline</span>';
-            } else {
-                const label = mode === 'detect'
-                    ? 'Pallet detection (needs detector running)...'
-                    : `Connecting to ${mode.toUpperCase()}...`;
-                navCameraFeed.innerHTML = `<span class="muted" style="font-size: 0.75rem;">${label}</span>`;
-            }
+        if (navCameraFeed) navCameraFeed.style.aspectRatio = '';
+        if (mode === 'off') {
+            window.sendCommand?.({command: 'stop_camera'});
+            showCameraStatus('Camera Offline');
+        } else {
+            requestCameraFrames();
         }
 
         console.log('[Nav] Camera mode:', mode);
@@ -2459,6 +2477,10 @@
     window.updateNavUI = updateNavUI;
     window.onNavTransportChange = function (connected) {
         if (!connected) { navStarting = false; setActiveTool(null); stopManualTeleop(); }
+        if (cameraMode !== 'off') {
+            if (connected) requestCameraFrames();
+            else showCameraStatus('WebSocket disconnected');
+        }
         updateNavUI();
         window.updateNavPosition();
     };

@@ -227,6 +227,7 @@ class PalletDetectorNode(Node):
 
     MIN_DEPTH_M = 0.1
     MAX_DEPTH_M = 10.0
+    BOX_HEIGHT_OFFSET_M = 0.01
     # BGR colors shared by normal pallet and retrieval debug views.
     DETECTION_COLORS = {'pallet': (0, 255, 0), 'box': (255, 0, 0),
                         'hole': (0, 165, 255)}  # orange in OpenCV BGR
@@ -292,6 +293,12 @@ class PalletDetectorNode(Node):
         # the vertical centerline. 1.0 side = full width (previous behaviour).
         self.declare_parameter('retrieval_roi_side_frac', 0.75)
         self.declare_parameter('retrieval_roi_bottom_frac', 1.0)
+        self.declare_parameter('retrieval_preview_slot', '')
+        self.declare_parameter('retrieval_preview_height_m', 0.0)
+        self.declare_parameter('retrieval_preview_height_tolerance_m', 0.0)
+        self.retrieval_preview_slot = self.get_parameter('retrieval_preview_slot').value
+        self.retrieval_preview_height_m = self.get_parameter('retrieval_preview_height_m').value
+        self.retrieval_preview_height_tolerance_m = self.get_parameter('retrieval_preview_height_tolerance_m').value
         self.declare_parameter('inference_device', 'cpu')
         self.inference_device = str(self.get_parameter('inference_device').value)
 
@@ -333,6 +340,11 @@ class PalletDetectorNode(Node):
         self.declare_parameter('corr_dx_m', -0.0157)
         self.declare_parameter('corr_dy_m', 0.0086)
         self.declare_parameter('corr_yaw_res_deg', 4.4)
+        self.declare_parameter('corr_frontal_dx_m', -0.03)
+        self._corr_frontal_dx_m = float(self.get_parameter('corr_frontal_dx_m').value)
+        self.declare_parameter('corr_frontal_yaw_deg', 2.0)
+        self._corr_frontal_yaw_rad = math.radians(
+            float(self.get_parameter('corr_frontal_yaw_deg').value))
         # False = use the built-in values above. True = read `correction_file`
         # instead (hot-reloaded; it replaces the built-in values, never adds).
         self.declare_parameter('use_correction_file', False)
@@ -386,10 +398,8 @@ class PalletDetectorNode(Node):
         self.nearest_band_m = float(self.get_parameter('nearest_band_m').value)
         self.declare_parameter('yaw_margin_deg', 10.0)
         self.yaw_margin_deg = float(self.get_parameter('yaw_margin_deg').value)
-        # A search target is only locked (pose/TF published) after this many
-        # consecutive frames agree on the same candidate -> prevents flicker
-        # between two similar pallets on single-frame RANSAC noise.
-        self.declare_parameter('lock_confirm_frames', 5)
+        # Count matching eligible observations before publishing a target pose.
+        self.declare_parameter('lock_confirm_frames', 3)
         self.lock_confirm_frames = max(1, int(self.get_parameter('lock_confirm_frames').value))
         # A tracking frame whose nearest candidate is farther than this from
         # the lock anchor does NOT drop the lock: it is treated as a miss
@@ -419,14 +429,7 @@ class PalletDetectorNode(Node):
         # target while it stays within the re-acquire radius.
         self.locked_target_base = None   # (x_base, y_base)
         self.locked_time = 0.0
-        # Pending search target: the candidate position we are confirming. Lock
-        # only fires once lock_confirm_frames consecutive frames pick the same
-        # pallet (within pending_match_m). None while in tracking / no
-        # candidates. _pend_det is the detection being confirmed (drawn in the
-        # debug image while confirming).
-        self._pend_pos = None            # (x_base, y_base)
-        self._pend_n = 0
-        self._pend_det = None            # dict: candidate being confirmed
+        self._clear_pending_target()
 
         # Rotation correcting the tilt missing from TF, expressed in the optical frame.
         # camera_link pitched down by theta about its own Y axis:
@@ -589,6 +592,10 @@ class PalletDetectorNode(Node):
                 f'dyaw={math.degrees(self._corr_yaw_res):+.2f} deg '
                 f'(correction_file ignored; set use_correction_file:=true to use it)')
 
+        self.get_logger().info(
+            f'Frontal pallet correction: dx={self._corr_frontal_dx_m * 1000:+.1f} mm '
+            f'dyaw={math.degrees(self._corr_frontal_yaw_rad):+.2f} deg '
+            '(full through 5 deg, tapered to zero at 15 deg)')
         self.get_logger().info('Pallet Detector Node initialized')
         self.get_logger().info(f'Model path: {self.model_path}')
         self.get_logger().info(f'Conf threshold: {self.conf_threshold}')
@@ -621,14 +628,16 @@ class PalletDetectorNode(Node):
         self._corr_t_res = np.array([f('dx_m'), f('dy_m'), 0.0])
         self._corr_yaw_res = math.radians(f('yaw_res_deg'))
 
-    def _correct_base_pose(self, p_base: np.ndarray, yaw_base: float):
+    def _correct_base_pose(self, p_base: np.ndarray, yaw_base: float,
+                           *, has_surface_yaw: bool = False):
         """Apply the fitted correction to a base-frame pose.
 
         x_corr = x + gain_x*r + k_xy*y + dx
         y_corr = y + gain_y*r + k_yy*y + dy
         yaw_corr = yaw + yaw_res
         where r = horizontal range and x, y = the DETECTED base position (the
-        same inputs the correction was fitted on). No-op without a correction file.
+        same inputs the correction was fitted on). The frontal X and yaw offsets
+        use the surface yaw after the affine correction to compute their weight.
         """
         if self._corr_t_res is None:
             return p_base, yaw_base
@@ -636,10 +645,20 @@ class PalletDetectorNode(Node):
         r = math.hypot(x, y)
         gx, gy = self._corr_gains
         kxy, kyy = self._corr_k
-        p_base = p_base + np.array([gx * r + kxy * y + self._corr_t_res[0],
+        yaw_corr = normalize_angle(yaw_base + self._corr_yaw_res)
+        dx = gx * r + kxy * y + self._corr_t_res[0]
+        if has_surface_yaw:
+            # Full correction through 5 deg, taper to zero by 15 deg.
+            yaw_deg = math.degrees(yaw_corr)
+            frontal_weight = min(1.0, max(0.0, (15.0 - abs(yaw_deg)) / 10.0))
+            dx += self._corr_frontal_dx_m * frontal_weight
+            yaw_corr = normalize_angle(yaw_corr + self._corr_frontal_yaw_rad * frontal_weight)
+            if yaw_deg < -45.0:
+                dx = 0.0
+        p_base = p_base + np.array([dx,
                                     gy * r + kyy * y + self._corr_t_res[1],
                                     0.0])
-        return p_base, normalize_angle(yaw_base + self._corr_yaw_res)
+        return p_base, yaw_corr
 
     def _load_correction(self, force: bool = False):
         """Read the correction file; reload when its mtime changes.
@@ -783,6 +802,8 @@ class PalletDetectorNode(Node):
     def _on_detection_enable(self, msg: Bool):
         enabled = bool(msg.data)
         if enabled != self._detection_enabled:
+            self._clear_pending_target()
+            self.locked_target_base = None
             self._detection_enabled = enabled
             self.get_logger().info(
                 'Pallet inference ' + ('enabled' if enabled else 'paused; model kept warm'))
@@ -858,6 +879,13 @@ class PalletDetectorNode(Node):
             return 0.0
         return float(np.percentile(vals, self.depth_percentile))
 
+    def _pallet_depth_m(self, pallet, depth_img, depth_encoding):
+        depth_m = self.extract_depth_in_obb(depth_img, pallet['box'], depth_encoding)
+        if depth_m <= 0.0:
+            depth_m = self.extract_depth_at_point(
+                depth_img, pallet['u'], pallet['v'], depth_encoding)
+        return depth_m
+
     def lookup_rt(self, target: str, source: str,
                   cam_corr: bool = False) -> Optional[Tuple[np.ndarray, np.ndarray]]:
         """Return (R, t) such that p_target = R @ p_source + t (latest TF).
@@ -880,20 +908,22 @@ class PalletDetectorNode(Node):
         return R, np.array([t.x, t.y, t.z])
 
     def _on_retrieval_candidates_enable(self, msg: Bool):
-        self._retrieval_candidates_enabled = bool(msg.data)
+        if self._retrieval_candidates_enabled != bool(msg.data):
+            self._clear_pending_target()
+            self.locked_target_base = None
+            self._retrieval_candidates_enabled = bool(msg.data)
 
     def _publish_retrieval_candidates(self, pallets, depth_img,
                                       depth_encoding: str, header):
         """Publish poses for every pallet detection for the isolated retrieval flow."""
-        if not self._retrieval_candidates_enabled:
-            return
-        rt_map_base = self.lookup_rt(self.target_frame, self.base_frame)
-        if rt_map_base is None:
-            return
-        R_mb, t_mb = rt_map_base
         msg = PoseArray()
         msg.header.stamp = header.stamp
         msg.header.frame_id = self.target_frame
+        rt_map_base = self.lookup_rt(self.target_frame, self.base_frame)
+        if rt_map_base is None:
+            self.retrieval_candidates_pub.publish(msg)
+            return 0
+        R_mb, t_mb = rt_map_base
         for det in pallets:
             p_base, _cost = self.evaluate_candidate(
                 det, depth_img, depth_encoding, header)
@@ -907,16 +937,13 @@ class PalletDetectorNode(Node):
             p_map = R_mb @ p_base + t_mb
             yaw_map = math.atan2(R_mb[1, 0], R_mb[0, 0]) + yaw_base
             # HUD-only metadata on this frame; does not change the pose.
-            depth = self.extract_depth_in_obb(depth_img, det['box'], depth_encoding)
-            if depth <= 0.0:
-                depth = self.extract_depth_at_point(
-                    depth_img, det['u'], det['v'], depth_encoding)
+            depth = self._pallet_depth_m(det, depth_img, depth_encoding)
             p_cam = self.pixel_to_3d(float(det['u']), float(det['v']), depth)
             det.update(depth_m=float(depth), x_3d=float(p_cam[0]),
                        y_3d=float(p_cam[1]), z_3d=float(p_cam[2]),
                        x_base=float(p_base[0]), y_base=float(p_base[1]),
                        z_base=float(p_base[2]), x_map=float(p_map[0]),
-                       y_map=float(p_map[1]), yaw_deg=math.degrees(yaw_base))
+                       y_map=float(p_map[1]), z_map=float(p_map[2]), yaw_deg=math.degrees(yaw_base))
             pose = PoseStamped().pose
             pose.position.x, pose.position.y, pose.position.z = map(float, p_map)
             pose.orientation.z = math.sin(yaw_map / 2.0)
@@ -1236,10 +1263,7 @@ class PalletDetectorNode(Node):
         heading is how far the target is off the robot's forward axis.
         A close, front-facing, high-confidence pallet wins.
         """
-        depth_m = self.extract_depth_in_obb(depth_img, det['box'], depth_encoding)
-        if depth_m <= 0.0:
-            depth_m = self.extract_depth_at_point(
-                depth_img, det['u'], det['v'], depth_encoding)
+        depth_m = self._pallet_depth_m(det, depth_img, depth_encoding)
         if not (self.MIN_DEPTH_M < depth_m < self.MAX_DEPTH_M):
             return None, float('inf')
 
@@ -1314,6 +1338,58 @@ class PalletDetectorNode(Node):
         if s_inc - s_best > math.radians(self.yaw_margin_deg):
             return c_best
         return incumbent
+
+    def _clear_pending_target(self):
+        self._pend_pos = None
+        self._pend_n = 0
+        self._pend_det = None
+        self._pend_single = False
+        self._pend_last_hit = 0.0
+        # Keep a window of at least nine frames for intermittent single-target misses.
+        self._pend_frames = deque(maxlen=max(9, 2 * self.lock_confirm_frames - 1))
+
+    def _confirm_search_target(self, best, *, single, incompatible, now):
+        # With one visible pallet, an unknown height/depth can interrupt a good
+        # sequence. Keep its anchor briefly, but only count eligible frames.
+        if self._pend_pos is not None and (
+                single != self._pend_single or (single and now - self._pend_last_hit > self.lock_timeout_s)):
+            self._clear_pending_target()
+        if best is None:
+            self._pend_det = None  # never render a detection from a previous image
+            if not single or incompatible:
+                self._clear_pending_target()
+            elif self._pend_pos is not None:
+                self._pend_frames.append(False)
+                self._pend_n = sum(self._pend_frames)
+                if not self._pend_n:
+                    self._clear_pending_target()
+            return None
+
+        det, pos, cost = best
+        xy = (float(pos[0]), float(pos[1]))
+        if self._pend_pos is not None:
+            distance = math.dist(xy, self._pend_pos)
+            if distance >= self.pending_match_m or not math.isfinite(distance):
+                self.get_logger().info(
+                    f'[CONFIRM] reset: target move {distance:.2f}m '
+                    f'>= pending_match {self.pending_match_m:.2f}m', throttle_duration_sec=1.0)
+                self._clear_pending_target()
+        if self._pend_pos is None:
+            self._pend_pos = xy
+            self._pend_single = single
+        self._pend_last_hit = now
+        self._pend_frames.append(True)
+        self._pend_n = sum(self._pend_frames)
+        self._pend_det = det
+        if self._pend_n < self.lock_confirm_frames:
+            return None
+        self.locked_target_base = xy
+        self.locked_time = now
+        self._clear_pending_target()
+        self.get_logger().info(
+            f'[SEARCHING] -> [LOCKED] Target: ({xy[0]:.2f}, {xy[1]:.2f}) m '
+            f'(cost={cost:.2f}, conf={det["conf"]:.2f})', throttle_duration_sec=1.0)
+        return det
 
     def is_pallet_loaded(self, pallet: dict, boxes: List[dict]) -> bool:
         """2D box/pallet association: does the pallet carry at least one box?
@@ -1549,9 +1625,20 @@ class PalletDetectorNode(Node):
         height = max(lids) - float(np.median(bottoms))
         return height if height > 0 and np.isfinite(height) else None
 
+    def _correct_cargo_height(self, raw_height, pallet, depth_img, depth_encoding):
+        # Ignore floating-point residue at the 15 cm correction boundary.
+        if round(raw_height, 9) <= 0.15:
+            return raw_height
+        depth_m = pallet.get('depth_m')
+        if depth_m is None:
+            depth_m = self._pallet_depth_m(pallet, depth_img, depth_encoding)
+        if 1.5 < depth_m < self.MAX_DEPTH_M:
+            return raw_height + self.BOX_HEIGHT_OFFSET_M
+        return raw_height
+
     def measure_box_heights(self, pallet, boxes, depth_img, depth_encoding, header,
                             all_pallets=None):
-        """Cargo height is Z_max - Z_min over boxes assigned to one pallet."""
+        """Measure the height of the load on one pallet and apply the offset once."""
         if not self.use_box_height_class:
             return
         pallet.pop('max_box_height_m', None)
@@ -1602,16 +1689,17 @@ class PalletDetectorNode(Node):
         if surfaces is None:
             estimate = self._estimate_cargo_height(bases, tops, depth_img, depth_encoding, *rt)
             if estimate is not None:
+                estimate = self._correct_cargo_height(estimate, pallet, depth_img, depth_encoding)
                 pallet['estimated_height_m'] = estimate
                 for box in associated:
                     box['estimated_height_m'] = estimate
             return
         z_min, z_max = surfaces
         raw_height = z_max - z_min
-        # Remove floating-point residue at the 0.30 m class boundary.
-        height = round(raw_height, 9)
-        if not np.isfinite(height) or height <= 0:
+        if not np.isfinite(raw_height) or round(raw_height, 9) <= 0:
             return
+        # Remove floating-point residue at the 0.30 m class boundary.
+        height = round(self._correct_cargo_height(raw_height, pallet, depth_img, depth_encoding), 9)
         cargo_class = 'tall' if height >= self.box_height_threshold_m else 'medium'
         pallet.update(max_box_height_m=height, max_box_height_raw_m=raw_height,
                       max_box_class=cargo_class,
@@ -1619,6 +1707,17 @@ class PalletDetectorNode(Node):
         for box in associated:
             box['height_m'], box['height_class'] = height, cargo_class
             box['height_raw_m'] = raw_height
+
+    def _cargo_class_and_height(self, pallet) -> Tuple[Optional[str], Optional[float]]:
+        height = pallet.get('max_box_height_m')
+        if height is not None:
+            return pallet.get('max_box_class'), height
+        estimate = pallet.get('estimated_height_m')
+        if estimate is None:
+            return None, None
+        height = round(estimate, 9)
+        cargo_class = 'tall' if height >= self.box_height_threshold_m else 'medium'
+        return cargo_class, height
 
     # ==================================================================
     # Publishing helpers
@@ -1652,11 +1751,7 @@ class PalletDetectorNode(Node):
         """
         camera_frame = header.frame_id or self.camera_frame_param
 
-        depth_m = self.extract_depth_in_obb(depth_img, det['box'], depth_encoding)
-        if depth_m <= 0.0:
-            # fallback: small window around the centre
-            depth_m = self.extract_depth_at_point(
-                depth_img, det['u'], det['v'], depth_encoding)
+        depth_m = self._pallet_depth_m(det, depth_img, depth_encoding)
         if not (self.MIN_DEPTH_M < depth_m < self.MAX_DEPTH_M):
             return False
 
@@ -1677,6 +1772,7 @@ class PalletDetectorNode(Node):
         if self.use_depth_yaw:
             yaw_raw = self.estimate_yaw_from_depth(
                 depth_img, det, depth_encoding, depth_m, camera_frame, p_base)
+        has_surface_yaw = True
         if yaw_raw is not None:
             yaw_base = self._filter_yaw(yaw_raw)
         elif self.yaw_out is not None and (time.monotonic() - self.yaw_last_t) < 1.0:
@@ -1684,11 +1780,13 @@ class PalletDetectorNode(Node):
         else:
             # Fallback: pallet perpendicular to the line of sight robot -> pallet
             yaw_base = math.atan2(p_base[1], p_base[0])
+            has_surface_yaw = False
 
         # --- 3b. Calibration correction (base frame) ----------------------
         # Same affine model the correction was fitted on; applied here, after
         # p_base / yaw are final, so published base AND map poses are corrected.
-        p_base, yaw_base = self._correct_base_pose(p_base, yaw_base)
+        p_base, yaw_base = self._correct_base_pose(
+            p_base, yaw_base, has_surface_yaw=has_surface_yaw)
 
         R_pb = yaw_to_rot(yaw_base)       # pallet orientation in base
         R_pc = R_bc.T @ R_pb              # pallet orientation in camera optical
@@ -1798,7 +1896,8 @@ class PalletDetectorNode(Node):
         """Optional X/Y/Yaw HUD for both normal and retrieval debug frames."""
         if not self.show_detection_table:
             return
-        x, y, box_w, box_h = 10, 90, 310, 200
+        # Inset the top edge so the full 2 px border stays inside the frame.
+        x, y, box_w, box_h = 10, 5, 310, 152
         cv2.rectangle(debug_img, (x, y), (x + box_w, y + box_h), (0, 0, 0), -1)
         cv2.rectangle(debug_img, (x, y), (x + box_w, y + box_h), (0, 255, 0), 2)
 
@@ -1809,11 +1908,9 @@ class PalletDetectorNode(Node):
         rows = [
             f'=== {title} ===',
             f"Class: {det.get('class', '?')}  Conf: {val('conf')}",
-            f"Depth: {val('depth_m', 3)} m",
-            f"Cam  X:{val('x_3d')} Y:{val('y_3d')} Z:{val('z_3d')}",
-            f"Base X:{val('x_base')} Y:{val('y_base')} Z:{val('z_base')}",
-            f"Map  X:{val('x_map')} Y:{val('y_map')}",
-            f"Yaw(base): {val('yaw_deg', 1)} deg",
+            f"Base X:{val('x_base', 3)} Y:{val('y_base', 3)} Z:{val('z_base')}",
+            f"Map  X:{val('x_map', 3)} Y:{val('y_map', 3)}",
+            f"Yaw(base): {val('yaw_deg')} deg",
         ]
         if self.use_box_height_class and 'max_box_class' in det:
             h = det.get('max_box_height_m')
@@ -1874,6 +1971,14 @@ class PalletDetectorNode(Node):
             abs(float(p['center'][0]) - width / 2.0),
             -float(p.get('conf', 0.0)))) if pallets else None
 
+    def _retrieval_visual_target(self, detections, width):
+        if not self.retrieval_preview_slot:
+            return self._roi_visual_target(detections, width)
+        matching = [det for det in detections if det.get('class') == 'pallet'
+                    and abs(det.get('z_map', math.inf) - self.retrieval_preview_height_m)
+                    <= self.retrieval_preview_height_tolerance_m]
+        return matching[0] if len(matching) == 1 else None
+
     def _measure_preview_height(self, target, detections, depth_img, encoding, header):
         if target is None or 'max_box_height_m' in target or 'estimated_height_m' in target:
             return
@@ -1918,6 +2023,25 @@ class PalletDetectorNode(Node):
             label += f" [est. {det['estimated_height_m'] * 100:.1f}cm]"
         return label
 
+    @staticmethod
+    def _draw_detection_label(debug_img, det, label, origin, color):
+        font, scale, thickness = cv2.FONT_HERSHEY_SIMPLEX, 0.5, 2
+        if det['class'] == 'pallet' and np.isfinite(det['box']).all():
+            h, w = debug_img.shape[:2]
+            (text_w, text_h), baseline = cv2.getTextSize(label, font, scale, thickness)
+            ys = det['box'][:, 1]
+            gap = 6
+            margin = 2
+            x = int(det['center'][0]) - text_w // 2
+            y = math.ceil(ys.max()) + gap + text_h
+            max_y = h - baseline - margin
+            if y > max_y:
+                # Near the bottom of the frame, put the text above the pallet.
+                y = math.floor(ys.min()) - gap - baseline
+            origin = (max(margin, min(x, w - text_w - margin)),
+                      max(text_h + margin, min(y, max_y)))
+        cv2.putText(debug_img, label, origin, font, scale, color, thickness)
+
     def _draw_roi_target(self, debug_img: np.ndarray,
                          detections: List[dict], target: Optional[dict]) -> None:
         """Display just the visual target and its associated box/hole labels."""
@@ -1933,9 +2057,8 @@ class PalletDetectorNode(Node):
             self._draw_detection_outline(debug_img, det, color)
             cx, cy = map(int, det['center'])
             cv2.circle(debug_img, (cx, cy), 4, color, -1)
-            cv2.putText(debug_img,
-                        self._detection_label(det),
-                        (cx + 8, cy - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+            self._draw_detection_label(debug_img, det, self._detection_label(det),
+                                       (cx + 8, cy - 8), color)
 
     def create_idle_normal_debug_image(self, color_img: np.ndarray,
                                        detections: List[dict], target=None,
@@ -2011,8 +2134,8 @@ class PalletDetectorNode(Node):
                 color = self.DETECTION_COLORS.get(det['class'], (180, 180, 180))
 
                 self._draw_detection_outline(debug_img, det, color)
-                cv2.circle(debug_img, (int(det['center'][0]), int(det['center'][1])),
-                           5, color, -1)
+                cx, cy = map(int, det['center'])
+                cv2.circle(debug_img, (cx, cy), 5, color, -1)
 
                 label = self._detection_label(det)
                 if det['class'] == 'pallet':
@@ -2024,9 +2147,7 @@ class PalletDetectorNode(Node):
                         load_tag = '[LOADED]' if self.is_pallet_loaded(det, all_boxes) \
                             else '[EMPTY]'
                         label = f"{label} {load_tag}"
-                cv2.putText(debug_img, label,
-                            (int(det['center'][0]) + 10, int(det['center'][1]) - 10),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+                self._draw_detection_label(debug_img, det, label, (cx + 10, cy - 10), color)
 
         if self.show_detection_table and best_detection and 'x_3d' in best_detection:
             self._draw_detection_table(debug_img, best_detection, 'PALLET DETECTION')
@@ -2050,7 +2171,7 @@ class PalletDetectorNode(Node):
         return debug_img
 
     def create_retrieval_debug_image(self, color_img: np.ndarray,
-                                     detections: List[dict], localized_count: int):
+                                     detections: List[dict], target, slot=''):
         """Retrieval ROI for RQT: just one visual pallet and its companions.
 
         Drawing does NOT filter /pallet_retrieval/candidates or alter the
@@ -2062,10 +2183,10 @@ class PalletDetectorNode(Node):
         if roi is not None:
             x0, x1, y0, y1 = roi
             cv2.rectangle(debug_img, (x0, y0), (x1, y1), (0, 255, 255), 2)
-            cv2.putText(debug_img, 'RETRIEVAL ROI', (x0 + 6, y0 + 20),
+            label = f'RETRIEVAL {slot}' if slot else 'RETRIEVAL ROI'
+            cv2.putText(debug_img, label, (x0 + 6, y0 + 20),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2,
                         cv2.LINE_AA)
-        target = self._roi_visual_target(detections, w)
         self._draw_roi_target(debug_img, detections, target)
         if target is not None:
             self._draw_detection_table(debug_img, target, 'PALLET RETRIEVAL')
@@ -2133,7 +2254,7 @@ class PalletDetectorNode(Node):
                     header, stream='normal', legacy=False)
                 self.publish_debug_image(
                     self.create_retrieval_debug_image(
-                        color_img, retrieval_dets, localized_count=0),
+                        color_img, retrieval_dets, self._roi_visual_target(retrieval_dets, color_img.shape[1])),
                     header, stream='retrieval', legacy=False)
             return
 
@@ -2154,10 +2275,10 @@ class PalletDetectorNode(Node):
                 f'[retrieval] central-strip pallet detections={len(retrieval_pallets)}, '
                 f'localized poses={localized_count}', throttle_duration_sec=1.0)
             if self.publish_debug:
-                target = self._roi_visual_target(retrieval_detections, color_img.shape[1])
+                target = self._retrieval_visual_target(retrieval_detections, color_img.shape[1])
                 self._measure_preview_height(target, retrieval_detections, depth_img, depth_encoding, header)
                 debug_img = self.create_retrieval_debug_image(
-                    color_img, retrieval_detections, localized_count)
+                    color_img, retrieval_detections, target, self.retrieval_preview_slot)
                 self.publish_debug_image(debug_img, header, stream='retrieval')
             return
 
@@ -2199,7 +2320,7 @@ class PalletDetectorNode(Node):
                     continue
                 self.measure_box_heights(det, boxes, depth_img,
                                          depth_encoding, header, pallets)
-                cls = det.get('max_box_class')
+                cls, _ = self._cargo_class_and_height(det)
                 if cls in self.target_cargo_classes:
                     eligible_ids.add(id(det))
                 elif cls not in ('medium', 'tall'):
@@ -2261,55 +2382,12 @@ class PalletDetectorNode(Node):
                         throttle_duration_sec=1.0)
 
         if best_detection is None and self.locked_target_base is None:
-            # 3.3b: Search mode - nearest-with-yaw-fallback pick, restricted
-            #       to the (box-gated) search pool when require_loaded.
-            #       The pick is confirmed over lock_confirm_frames consecutive
-            #       frames (same pallet within pending_match_m) before it is
-            #       locked and pose/TF get published. While confirming,
-            #       best_detection stays None -> detections are still
-            #       published, the debug image shows the pending candidate,
-            #       no pose/TF.
             search = [c for c in candidates if id(c[0]) in pool_ids]
-            if not search:
-                self._pend_pos = None
-                self._pend_n = 0
-                self._pend_det = None
-            else:
-                prefer = self._pend_pos if self._pend_pos is not None \
-                    else self.locked_target_base
-                best = self._pick_target(search, depth_img, depth_encoding,
-                                          header, prefer_pos=prefer)
-                pb = best[1]
-                pb_t = (float(pb[0]), float(pb[1]))
-                if (self._pend_pos is not None and
-                        math.hypot(pb_t[0] - self._pend_pos[0],
-                                    pb_t[1] - self._pend_pos[1])
-                        < self.pending_match_m):
-                    self._pend_n += 1
-                    self._pend_det = best[0]
-                else:
-                    if self._pend_pos is not None:
-                        d_reset = math.hypot(pb_t[0] - self._pend_pos[0],
-                                             pb_t[1] - self._pend_pos[1])
-                        self.get_logger().info(
-                            f'[CONFIRM] reset: target move {d_reset:.2f}m '
-                            f'>= pending_match {self.pending_match_m:.2f}m',
-                            throttle_duration_sec=1.0)
-                    self._pend_pos = pb_t
-                    self._pend_n = 1
-                    self._pend_det = best[0]
-                if self._pend_n >= self.lock_confirm_frames:
-                    best_detection = best[0]
-                    self.locked_target_base = pb_t
-                    self.locked_time = now_mono
-                    self._pend_pos = None
-                    self._pend_n = 0
-                    self._pend_det = None
-                    self.get_logger().info(
-                        f'[SEARCHING] -> [LOCKED] Target: ({pb_t[0]:.2f}, '
-                        f'{pb_t[1]:.2f}) m '
-                        f'(cost={best[2]:.2f}, conf={best_detection["conf"]:.2f})',
-                        throttle_duration_sec=1.0)
+            best = (self._pick_target(search, depth_img, depth_encoding, header,
+                                      prefer_pos=self._pend_pos) if search else None)
+            best_detection = self._confirm_search_target(
+                best, single=len(pallets) == 1, incompatible=incompatible_loaded_count > 0,
+                now=now_mono)
 
         # Terminal log of the current lock state (SEARCHING when no lock held)
         if self.locked_target_base is not None:
@@ -2324,17 +2402,16 @@ class PalletDetectorNode(Node):
         mode_label = 'LOCKED' if self.locked_target_base is not None else 'SEARCH'
 
         # 3.4: finalize - heavy RANSAC yaw + TF publishing (unchanged)
+        cargo_class = None
         if best_detection is not None:
             ok = self.compute_pallet_poses(best_detection, depth_img,
                                            depth_encoding, header)
             if ok:
-                # Height classification only runs on a confirmed target, using
-                # the boxes already detected this frame (no re-training; depth
-                # principle shared with the pallet pose).
-                self.measure_box_heights(best_detection, boxes, depth_img,
-                                          depth_encoding, header, pallets)
-                cargo_class = best_detection.get('max_box_class')
-                cargo_height = best_detection.get('max_box_height_m')
+                # Reuse the same frame's height used by the cargo filter.
+                if not self.target_cargo_classes:
+                    self.measure_box_heights(best_detection, boxes, depth_img,
+                                             depth_encoding, header, pallets)
+                cargo_class, cargo_height = self._cargo_class_and_height(best_detection)
                 if cargo_class in ('medium', 'tall') and cargo_height is not None:
                     cargo_msg = String()
                     cargo_msg.data = json.dumps({
@@ -2356,10 +2433,12 @@ class PalletDetectorNode(Node):
             'loaded_pallets': loaded_count,
             'unlocalized_loaded': max(0, loaded_count - localizable_loaded_count),
             'compatible_pallets': compatible_count,
+            'pending_confirm_frames': self._pend_n,
+            'lock_confirm_frames': self.lock_confirm_frames,
             'unknown_loaded': unknown_loaded_count,
             'incompatible_loaded': incompatible_loaded_count,
             'target_cargo_classes': sorted(self.target_cargo_classes),
-            'selected_class': (best_detection or {}).get('max_box_class'),
+            'selected_class': cargo_class,
         })
         self.target_status_pub.publish(target_status)
 
@@ -2398,7 +2477,7 @@ class PalletDetectorNode(Node):
                     # selection is pending. Identify this as a visual target.
                     debug_img = self.create_idle_normal_debug_image(
                         color_img, detections, preview, 'PALLET PREVIEW')
-                    cv2.putText(debug_img, 'SEARCH - preview', (10, 26),
+                    cv2.putText(debug_img, 'SEARCH - preview', (debug_img.shape[1] - 170, 26),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
                     self.publish_debug_image(debug_img, header)
                     return

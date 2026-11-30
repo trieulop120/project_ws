@@ -4,7 +4,7 @@ import {clipLaserStrips, createLaserTracker, LASER_MAX_STRIPS, LASER_UPDATE_MS} 
 export function createLaserObstacleLayer(scene, coverage) {
     const tracker = createLaserTracker();
     const geometry = new THREE.BoxGeometry(1,1,1);
-    const material = new THREE.MeshLambertMaterial({color:0x3f4e55});
+    const material = new THREE.MeshLambertMaterial({color: 0xef4444, emissive: 0xef4444, emissiveIntensity: 0.25});
     const mesh = new THREE.InstancedMesh(geometry,material,LASER_MAX_STRIPS);
     mesh.name = 'LaserScan obstacles';
     mesh.count = 0;

@@ -72,6 +72,7 @@ from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, qos_profi
 from amr_mission_manager.detector_args import with_cargo_classes
 from amr_mission_manager.aruco_route_gate import placement_leg
 from amr_mission_manager.pallet_recovery import PalletRecovery, finite_pose
+from amr_mission_manager.nav_retry import NAV_RETRY_DELAY_S, NAV_RETRY_LIMIT
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from action_msgs.srv import CancelGoal
@@ -112,6 +113,9 @@ CARGO_TYPE_BY_CLASS = {'medium': 'A', 'tall': 'B'}
 BUSY_STATES = (NAVIGATING, SETTLING, ALIGNING, INSERTING, AUTO_RECOVERING,
                WAITING_FOR_SENSOR, LIFTING,
                BACKING, HOMING, LOWERING)
+
+CONTROL_PERIOD_S = 0.05
+MIN_PING_SPACING_S = 0.04
 
 # Tham so (gia tri mac dinh). Launch chi truyen mot phan; phan con lai lay o day.
 DEFAULTS = {
@@ -216,7 +220,7 @@ DEFAULTS = {
     'lock_yaw_abort_deg': 4.0,
     # dung (sieu am)
     'stop_dist_cm': 4.5,
-    'confirm_count': 1,
+    'confirm_count': 2,
     'us_arm_m': 0.10,               # chi tin sieu am sau khi da di vao >= 10 cm tu cong
     'us_below_min_is_close': True,  # doc < min_range cung tinh la "sat"
     'max_insert_m': 0.90,           # quang toi da tu cong (= chieu dai cang + du)
@@ -224,6 +228,7 @@ DEFAULTS = {
     'align_timeout_s': 60.0,
     'total_timeout_s': 300.0,
     'range_stale_s': 0.7,
+    'echo_window_s': 0.20,          # maximum age/gap for insertion evidence
     'sensor_wait_timeout_s': 2.0,
     'tf_stale_s': 3.0,
     'tf_miss_max': 100,             # 5 s missing lookups at 20 Hz; command stays zero while waiting
@@ -773,15 +778,16 @@ class ApproachController:
                     abs(math.degrees(e_yaw)) > p['lock_yaw_abort_deg']:
                 return self._fail(f'Lech trong luc vao: lat={e_lat*100:+.1f} cm '
                                   f'yaw={math.degrees(e_yaw):+.1f} deg -> dung')
-            if depth >= p['us_arm_m']:
-                if not us_fresh:
-                    return self._fail('Mat du lieu sieu am -> dung xe')
-                if us_count >= int(p['confirm_count']):
-                    return 0.0, 0.0, f'Vao pallet {depth*100:.0f} cm tu cong, sieu am du mau', None
             if depth > p['max_insert_m']:
                 return self._fail(f'Da tien {depth:.2f} m tu cong ma sieu am chua dat nguong -> dung')
             if now - self.t_phase > p['insert_timeout_s']:
                 return self._fail('Tien vao qua thoi gian')
+            if not us_fresh:
+                return self._fail('Mat du lieu sieu am -> dung xe')
+            if us_count > 0:
+                if depth >= p['us_arm_m'] and us_count >= max(1, int(p['confirm_count'])):
+                    return 0.0, 0.0, f'Vao pallet {depth*100:.0f} cm tu cong, sieu am du mau', None
+                return 0.0, 0.0, None, None
             wz = self._steer(e_lat, ryaw, psi, p['lock_k_lat'], p['lock_max_offset_deg'])
             return p['insert_speed'], wz, None, None
 
@@ -827,6 +833,9 @@ class PalletMission(PalletRecovery, Node):
         self._manager_busy = None
         self._manager_status_t = 0.0
         self._nav_epoch = 0
+        self._nav_retry_at = None
+        self._nav_retry_count = 0
+        self._owned_nav_result = None
         self._nav_pending = None
         self._nav_results = []
         self._stop_request_futures = []
@@ -869,6 +878,10 @@ class PalletMission(PalletRecovery, Node):
 
         self._calib = None              # (y pallet trong khung xe, yaw pallet so voi xe) luc Detect OFF
         self._us_cm = None
+        self._us_echoes = deque(maxlen=32)  # (measurement time, cm) for distinct-ping checks
+        self._us_contact_stop = False
+        self._us_stamp_ns = 0
+        self._us_close_vote_t = 0.0
         self._us_valid_for_prelift = False
         self._us_t = 0.0
         self._us_count = 0
@@ -913,6 +926,7 @@ class PalletMission(PalletRecovery, Node):
         self._retrieval_slot = ''
         self._retrieval_pose = None
         self._retrieval_pose_t = 0.0
+        self._retrieval_pose_stamp_ns = 0
         self._retrieval_carry_height_cm = None
         self._retrieval_pick_lift_cm = None
         self._lift_next = 'pick_backoff'
@@ -1013,7 +1027,7 @@ class PalletMission(PalletRecovery, Node):
         self.create_service(Trigger, f'{NODE_NAME}/retrieval_detector_stop',
                             self._srv_retrieval_detector_stop)
 
-        self.create_timer(0.05, self._tick)
+        self.create_timer(CONTROL_PERIOD_S, self._tick)
         self.create_timer(0.5, self._slow_tick)
 
         self.get_logger().info(f'Pallet Mission ready (staging {self.stage_m:.2f} m)')
@@ -1032,12 +1046,17 @@ class PalletMission(PalletRecovery, Node):
 
     # ==================================================================
     def _set_state(self, state: str, msg: str = '', fail_phase=None):
+        if state not in (NAVIGATING, HOMING):
+            self._nav_retry_at = None
         if state in (*BUSY_STATES, DETECTING) and self._state not in (*BUSY_STATES, DETECTING):
             if self._resume_operation_id is None:
                 self._operation_id += 1
             self._resume_operation_id = None
         if state in (FAILED, STOPPED):
             self._capture_recovery()
+            if self._waiting_sensor == 'ultrasonic':
+                self._waiting_sensor = ''
+                self._sensor_return_state = self._range_wait_since = None
             self._cancel_all_nav()
             self._halt()
             self._lift_stop()
@@ -1080,7 +1099,9 @@ class PalletMission(PalletRecovery, Node):
         d = {'session_id': self._session_id, 'operation_id': self._operation_id,
              'last_resumed_checkpoint_id': self._last_resumed_checkpoint_id, 'state': self._state, 'msg': self._msg, 'samples': len(self._samples),
              'live': live, 'pallet': pallet, 'pre': pre, 'us_cm': us,
-             'us_count': self._us_count, 'us_fresh': us_fresh,
+             'us_count': self._us_count if self._recent_echo(time.monotonic()) else 0,
+             'us_fresh': us_fresh,
+             'recent_echo_cm': round(self._us_echoes[-1][1], 1) if self._recent_echo(time.monotonic()) else None,
              'us_pick_confirmed': self._us_pick_confirmed,
              'lift_cm': None if lift is None else round(lift, 1),
              'cargo': self._cargo,
@@ -1121,6 +1142,8 @@ class PalletMission(PalletRecovery, Node):
         self.pub_status.publish(m)
 
     def _handling_status(self):
+        if self._nav_retry_at is not None:
+            return AUTO_RECOVERING
         if self._state in (AUTO_RECOVERING, WAITING_FOR_SENSOR):
             return self._state
         if self._state in (FAILED, STOPPED) and self._checkpoint is not None:
@@ -1143,21 +1166,91 @@ class PalletMission(PalletRecovery, Node):
         self._samples.append((time.monotonic(), msg.pose.position.x,
                               msg.pose.position.y, yaw_from_quat(msg.pose.orientation)))
 
+    def _recent_echo(self, now):
+        return (bool(self._us_echoes) and
+                0 <= now - self._us_echoes[-1][0] <= min(self.p['echo_window_s'], self.p['range_stale_s']))
+
+    def _insertion_echo_ready(self, now):
+        return self._us_cm is not None and math.isfinite(self._us_cm) and self._recent_echo(now)
+
+    def _insertion_range_fresh(self, now):
+        # A stamped +inf is a live ping without a distance measurement.
+        return (self._us_cm is not None and
+                0 <= now - self._us_t <= min(self.p['echo_window_s'], self.p['range_stale_s']))
+
+    def _contact_cleared(self, now):
+        """Release a measured close stop only on two independent clear returns."""
+        if not self._insertion_echo_ready(now):
+            return False
+        latest = self._us_echoes[-1][0]
+        window = min(self.p['echo_window_s'], self.p['range_stale_s'])
+        stop_cm = 100.0 * float(np.float32(self._stop_cm_now() / 100.0))
+        for stamp, cm in reversed(self._us_echoes):
+            if cm < stop_cm or not 0 <= now - stamp <= window:
+                return False
+            if latest - stamp >= MIN_PING_SPACING_S:
+                return True
+        return False
+
+    def _monitor_insertion_range(self):
+        return (self._ctl.phase in (self._ctl.CONVERGE, self._ctl.GATE, self._ctl.LOCK)
+                and self._mode != 'retrieval_align' and (self._mode != 'drop' or self._drop_lifted))
+
+    def _reset_insertion_samples(self, *, keep_contact_stop=False):
+        # Buffered pre-lift or pre-Resume pings cannot confirm or clear a stop.
+        self._us_stamp_ns = max(self._us_stamp_ns, self.get_clock().now().nanoseconds)
+        self._us_echoes.clear()
+        self._us_count = 0
+        self._us_cm = None
+        self._us_t = 0.0
+        self._us_valid_for_prelift = False
+        if not keep_contact_stop:
+            self._us_contact_stop = False
+
     def _on_range(self, msg: Range):
-        # +inf is the bridge's explicit no-echo reading. A close, in-range
-        # return can come from the load already on the forks.
-        self._us_valid_for_prelift = msg.range == math.inf or (
-            math.isfinite(msg.range) and msg.range > 0.0
-            and msg.min_range <= msg.range <= msg.max_range)
-        cm = msg.range * 100.0 if math.isfinite(msg.range) else float('inf')
-        self._us_cm = cm
-        self._us_t = time.monotonic()
-        lo = msg.min_range * 100.0 if msg.min_range > 0.0 else 0.0
-        close = False
-        if math.isfinite(cm):
-            if cm < self._stop_cm_now() and (cm >= lo or self.p['us_below_min_is_close']):
-                close = True
-        self._us_count = self._us_count + 1 if close else 0
+        stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+        age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+        if stamp <= self._us_stamp_ns or not 0 <= age <= self.p['range_stale_s']:
+            return
+        self._us_stamp_ns = stamp
+        measured = time.monotonic() - age
+        distance = msg.range
+        limits_valid = (0 <= msg.min_range <= msg.max_range and
+                        msg.max_range > 0.0 and math.isfinite(msg.max_range))
+        no_echo = limits_valid and distance == math.inf
+        finite = limits_valid and math.isfinite(distance) and 0.0 < distance <= msg.max_range
+        valid = finite and (distance >= msg.min_range or self.p['us_below_min_is_close'])
+        self._us_valid_for_prelift = no_echo or (finite and distance >= msg.min_range)
+        if not valid:
+            # Bridge +inf means no echo. Keep at most one dropout between
+            # close samples. Other invalid data breaks the sequence immediately.
+            if not no_echo or self._us_cm == math.inf or not self._recent_echo(measured):
+                self._us_count = 0
+            self._us_t = measured
+            self._us_cm = math.inf if no_echo else None
+            if not no_echo:
+                self._us_echoes.clear()
+            return
+        cm = distance * 100.0
+        if distance < float(np.float32(self._stop_cm_now() / 100.0)):
+            if (not self._us_contact_stop
+                    and self._state in (ALIGNING, INSERTING, AUTO_RECOVERING, WAITING_FOR_SENSOR)
+                    and self._monitor_insertion_range()):
+                # Stop on receipt even when another ping arrives before the control timer.
+                self._us_contact_stop = True
+                self._cmd(0.0, 0.0)
+            if (not self._us_count or not self._recent_echo(measured)
+                    or measured - self._us_close_vote_t > self.p['echo_window_s']):
+                self._us_count = 1
+                self._us_close_vote_t = measured
+            elif measured - self._us_close_vote_t >= MIN_PING_SPACING_S:
+                # Buffered serial frames delivered together cannot confirm contact.
+                self._us_count += 1
+                self._us_close_vote_t = measured
+        else:
+            self._us_count = 0
+        self._us_echoes.append((measured, cm))
+        self._us_cm, self._us_t = cm, measured
 
     def _on_manager_status(self, msg):
         try:
@@ -1195,7 +1288,7 @@ class PalletMission(PalletRecovery, Node):
             pass
 
     def _on_drop_odom(self, msg: Odometry):
-        """Measured stop confirmation for DROP only; PICK handoff is unchanged."""
+        """Track measured motion for insertion and confirm stationary handoffs."""
         twist = msg.twist.twist
         speed = (math.hypot(twist.linear.x, twist.linear.y), abs(twist.angular.z))
         now = time.monotonic()
@@ -1248,6 +1341,8 @@ class PalletMission(PalletRecovery, Node):
             float(msg.pose.position.x), float(msg.pose.position.y),
             float(msg.pose.position.z), yaw_from_quat(q))
         self._retrieval_pose_t = time.monotonic()
+        stamp = msg.header.stamp
+        self._retrieval_pose_stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
 
     def _on_retrieval_nav_status(self, msg):
         # Action status is event-driven; keep the last known ownership state.
@@ -1388,8 +1483,10 @@ class PalletMission(PalletRecovery, Node):
             res.success = False
             res.message = f'invalid retrieval slot: {self._retrieval_slot!r}'
             return res
-        if (self._retrieval_pose is None or
-                time.monotonic() - self._retrieval_pose_t > 2.0):
+        pose_age_ns = self.get_clock().now().nanoseconds - self._retrieval_pose_stamp_ns
+        if (self._retrieval_pose is None or self._retrieval_pose_stamp_ns <= 0
+                or time.monotonic() - self._retrieval_pose_t > 2.0
+                or not -250_000_000 <= pose_age_ns <= 2_000_000_000):
             res.success = False
             res.message = 'no fresh slot-matched retrieval pose'
             return res
@@ -1483,9 +1580,7 @@ class PalletMission(PalletRecovery, Node):
         self._retrieval_pick_nav = ctx
         self._set_state(NAVIGATING, f'Retrieval staging: {self.p["retrieval_stage_m"]:.2f} m from detected pallet face')
         try:
-            future = self._nav.send_goal_async(self._staging_goal())
-            self._nav_pending = future
-            future.add_done_callback(lambda future: self._on_retrieval_pick_goal(future, ctx))
+            self._start_nav_leg(self._staging_goal(), lambda f: self._on_retrieval_pick_goal(f, ctx))
         except Exception as exc:
             self._fail_retrieval_pick_navigation(f'Cannot send retrieval staging goal: {exc}')
             return False, self._msg
@@ -1523,9 +1618,7 @@ class PalletMission(PalletRecovery, Node):
             return
         self._goal_handle = handle
         try:
-            result = handle.get_result_async()
-            self._nav_results.append(result)
-            result.add_done_callback(lambda future: self._on_retrieval_pick_nav_result(future, ctx))
+            self._watch_nav_result(handle, lambda f: self._on_retrieval_pick_nav_result(f, ctx))
         except Exception as exc:
             self._fail_retrieval_pick_navigation(f'Retrieval result subscription error: {exc}')
 
@@ -1557,6 +1650,9 @@ class PalletMission(PalletRecovery, Node):
             return
         if status not in (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_ABORTED,
                           GoalStatus.STATUS_CANCELED) or not self._retrieval_staging_reached():
+            if not ctx['handoff'] and self._schedule_nav_retry(status):
+                ctx['near_since'] = None
+                return
             self._fail_retrieval_pick_navigation('Retrieval staging outside position/yaw/clearance limits')
             return
         # Only a terminal result, not a cancel acknowledgement, releases Nav2.
@@ -1581,6 +1677,8 @@ class PalletMission(PalletRecovery, Node):
             self._fail_retrieval_pick_navigation('Lift HOME feedback lost during retrieval staging')
             return
         if self._state == NAVIGATING:
+            if self._run_pending_nav_retry(now):
+                return
             if ctx['cancel_at'] is not None:
                 if now - ctx['cancel_at'] > float(self.p['retrieval_stop_timeout_s']):
                     self._fail_retrieval_pick_navigation('Retrieval Nav2 cancellation not confirmed')
@@ -1638,7 +1736,18 @@ class PalletMission(PalletRecovery, Node):
             res.message = f'pallet mission busy or carrying (state={self._state})'
             return res
         self._pick_warming = False
-        ok, message = self._start_detector()
+        args = list(self.p['detector_extra_args'])
+        height = self._shelf.retrieval_height_m(self._retrieval_slot) if self._shelf else None
+        if height is not None:
+            tolerance = float(self._shelf.retrieval.get('height_tolerance_m', 0.14))
+            args += ['-p', f'retrieval_preview_slot:={self._retrieval_slot}',
+                     '-p', f'retrieval_preview_height_m:={float(height)}',
+                     '-p', f'retrieval_preview_height_tolerance_m:={tolerance}']
+        if self._detector_alive() and self._detector_command != self._detector_cmd(args):
+            self._terminate_detector()
+            res.success, res.message = False, 'Previous detector is shutting down; resume detection after it stops'
+            return res
+        ok, message = self._start_detector(args)
         if ok:
             # Use this node's latched publisher as the single authority for
             # detector enable. Retrieval must not publish a competing value
@@ -1803,7 +1912,7 @@ class PalletMission(PalletRecovery, Node):
         self._lift_goal = self._lift_height_now() or 0.0
         self._ins_msg = ''
         self._mode = 'pick'
-        self._us_count = 0
+        self._reset_insertion_samples()
         self._us_pick_confirmed = False
         self._cargo_samples.clear()
         if not carrying:
@@ -2134,12 +2243,19 @@ class PalletMission(PalletRecovery, Node):
                 self.get_logger().info(f'[diag] pallet nghieng {math.degrees(phi):+.1f} deg so voi xe, '
                                        f'bu detector: truoc {xb:.3f},{yb:.3f} -> sau {xb2:.3f},{yb2:.3f} (khung xe)')
             self._calib = (yb2, phi)
+            phi_deg = math.degrees(phi)
             # The near-straight trial was at 5 degrees and the two skewed
             # trials at +45 and -49 degrees. Blend between them and cap the trim.
-            weight = clamp((abs(math.degrees(phi)) - 5.0) / (45.0 - 5.0), 0.0, 1.0)
+            weight = clamp((abs(phi_deg) - 5.0) / (45.0 - 5.0), 0.0, 1.0)
             trim_key = 'pick_right_skew_lat_m' if phi < 0 else 'pick_left_skew_lat_m'
             lat_offset += weight * self.p[trim_key]
             yaw_offset_deg += (weight if phi >= 0 else -weight) * self.p['pick_skew_yaw_trim_deg']
+            if phi_deg < 0.0:
+                # Ramp in through 1 degree and taper out from 5 to 15 degrees.
+                right_skew_deg = -phi_deg
+                right_weight = min(right_skew_deg, 1.0)
+                frontal_weight = clamp((15.0 - right_skew_deg) / 10.0, 0.0, 1.0)
+                yaw_offset_deg -= 5.0 * right_weight * frontal_weight
 
         # ---- bu sai so he thong ----
         x, y, yaw = apply_offsets(est['x'], est['y'], est['yaw'],
@@ -2201,9 +2317,7 @@ class PalletMission(PalletRecovery, Node):
                         f'Dang toi diem dem ({px:.2f}, {py:.2f}, {math.degrees(pyaw):.0f}deg), '
                         f'cach mat pallet {self.stage_m:.2f} m')
         try:
-            fut = self._nav.send_goal_async(goal)
-            self._nav_pending = fut
-            fut.add_done_callback(lambda future: self._on_goal_sent(future, epoch))
+            self._start_nav_leg(goal, lambda f: self._on_goal_sent(f, epoch))
         except Exception as exc:
             self._set_state(FAILED, f'Cannot send pallet staging goal: {exc}')
             return False, self._msg
@@ -2223,6 +2337,70 @@ class PalletMission(PalletRecovery, Node):
         goal.pose = pose
         goal.behavior_tree = self._bt_path()
         return goal
+
+    def _start_nav_leg(self, goal, on_response):
+        self._nav_retry_count = 0
+        self._nav_retry_at = None
+        self._nav_goal = goal
+        self._nav_response = on_response
+        self._nav_route = self._route_path_loaded
+        self._send_nav_attempt()
+
+    def _send_nav_attempt(self):
+        self._nav_goal.pose.header.stamp = self.get_clock().now().to_msg()
+        self._nav_pending = self._nav.send_goal_async(self._nav_goal)
+        self._nav_pending.add_done_callback(self._nav_response)
+
+    def _watch_nav_result(self, handle, callback):
+        result = handle.get_result_async()
+        self._nav_results.append(result)
+        self._owned_nav_result = result
+
+        def complete(done):
+            if self._owned_nav_result is done:
+                self._owned_nav_result = None
+                callback(done)
+
+        result.add_done_callback(complete)
+
+    def _schedule_nav_retry(self, status):
+        if status != GoalStatus.STATUS_ABORTED or self._nav_retry_count >= NAV_RETRY_LIMIT:
+            return False
+        self._nav_retry_count += 1
+        self._nav_retry_at = time.monotonic() + NAV_RETRY_DELAY_S
+        self._handoff_t0 = None
+        self._msg = f'Nav2 aborted (6), retry {self._nav_retry_count}/{NAV_RETRY_LIMIT} in {NAV_RETRY_DELAY_S}s'
+        self.get_logger().warn(self._msg)
+        self._publish_status()
+        return True
+
+    def _run_pending_nav_retry(self, now):
+        if self._nav_retry_at is None:
+            return False
+        if now < self._nav_retry_at:
+            return True
+        self._nav_retry_at = None
+        speed = self._drop_odom_speed
+        stopped = (0 <= now - self._drop_odom_t <= self.p['drop_odom_stale_s'] and speed is not None
+                   and speed[0] <= self.p['drop_stop_linear_mps'] and speed[1] <= self.p['drop_stop_angular_rps'])
+        if (stopped and self._retrieval_nav_active is False and self._nav_pending is None
+                and self._goal_handle is None and not any(not f.done() for f in self._nav_results)
+                and self._nav.server_is_ready() and self._nav_route == self._route_path_loaded):
+            try:
+                self._send_nav_attempt()
+                self._msg = f'Nav2 retry {self._nav_retry_count}/{NAV_RETRY_LIMIT} sent'
+                return True
+            except Exception as exc:
+                reason = f'Cannot send navigation retry: {exc}'
+        else:
+            reason = 'Navigation retry blocked: check Nav2 ownership, route and stopped odometry'
+        if self._mode == 'drop':
+            self._fail_drop_navigation(reason)
+        elif self._retrieval_pick_nav is not None:
+            self._fail_retrieval_pick_navigation(reason)
+        else:
+            self._finish(FAILED, reason, fail_phase='NAVIGATION')
+        return True
 
     def _bt_path(self) -> str:
         try:
@@ -2255,9 +2433,7 @@ class PalletMission(PalletRecovery, Node):
             self._set_state(FAILED, 'Nav2 tu choi goal')
             return
         self._goal_handle = handle
-        result = handle.get_result_async()
-        self._nav_results.append(result)
-        result.add_done_callback(lambda future: self._on_nav_result(future, epoch))
+        self._watch_nav_result(handle, lambda f: self._on_nav_result(f, epoch))
 
     def _dist_to_pre(self) -> Optional[float]:
         pose = self._robot_pose(self.p['map_frame'])
@@ -2287,11 +2463,11 @@ class PalletMission(PalletRecovery, Node):
             self._set_state(STOPPED, 'Nav2 bi huy')
         else:
             d = self._dist_to_pre()
-            if d is not None and d <= self.p['nav_abort_ok_m']:
+            if status == GoalStatus.STATUS_ABORTED and d is not None and d <= self.p['nav_abort_ok_m']:
                 self.get_logger().warn(f'Nav2 status={status} nhung xe chi cach diem dem {d:.2f} m '
                                        f'-> tu canh chinh tiep')
                 self._start_settling(f'Nav2 khong dat dich chinh xac (con {d * 100:.0f} cm) -> tu canh')
-            else:
+            elif not self._schedule_nav_retry(status):
                 self._set_state(FAILED, f'Nav2 that bai (status={status}, cach diem dem '
                                         f'{"?" if d is None else f"{d:.2f}"} m)')
 
@@ -2361,6 +2537,7 @@ class PalletMission(PalletRecovery, Node):
         self._mode = 'pick'
         stage = float(self.p['retrieval_stage_m']) if self._retrieval_mode else self.stage_m
         self._ctl = ApproachController(self.p, stage)
+        self._reset_insertion_samples()
         self._tf_miss = 0
         self._phase_shown = None
         self._trimmed = False
@@ -2422,7 +2599,7 @@ class PalletMission(PalletRecovery, Node):
     def _restore_after_sensor_wait(self, message):
         prior = self._sensor_return_state
         started = self._tf_wait_since if self._waiting_sensor == 'tf' else self._range_wait_since
-        if started is not None:
+        if started is not None and self._waiting_sensor == 'tf':
             pause = max(0.0, time.monotonic() - started)
             for key in ('t_start', 't_phase', '_wait_t0', '_pulse_until'):
                 value = getattr(self._ctl, key, None)
@@ -2448,7 +2625,7 @@ class PalletMission(PalletRecovery, Node):
         self._cmd(0.0, 0.0)
         if self._state != WAITING_FOR_SENSOR or self._msg != message:
             self._set_state(WAITING_FOR_SENSOR, message)
-        if started is not None and now - started >= float(timeout_s):
+        if kind == 'tf' and started is not None and now - started >= float(timeout_s):
             self.get_logger().warn(
                 f'[WAITING_FOR_SENSOR] {kind} unavailable for {now-started:.1f}s; '
                 'mission and zero velocity retained', throttle_duration_sec=5.0)
@@ -2491,6 +2668,41 @@ class PalletMission(PalletRecovery, Node):
             'TRUOC luot di ngang; giu tham chieu sau luot nay va sau lift')
         return True
 
+    def _insertion_range_hold(self, now, pose, range_fresh):
+        ctl = self._ctl
+        if not self._monitor_insertion_range():
+            return False
+        if (self._waiting_sensor == 'ultrasonic' and self._range_wait_since is not None
+                and now - self._range_wait_since >= self.p['sensor_wait_timeout_s']):
+            self._finish(FAILED, self._msg + '; insertion stopped', fail_phase='ULTRASONIC')
+            return True
+        reason = ''
+        if not range_fresh:
+            reason = 'Waiting for a valid, fresh ultrasonic message'
+        elif self._us_count > 0 and self._insertion_echo_ready(now):
+            self._us_contact_stop = True
+            if ctl.phase == ctl.LOCK and self._line is not None:
+                _, _, along = line_errors(*pose, *self._line, ctl.p['face_offset_m'])
+                armed = along - ctl._a_lock0 >= ctl.p['us_arm_m']
+            else:
+                armed = False
+            if not armed:
+                reason = 'Ultrasonic return below stop distance before insertion depth'
+            elif self._us_count < max(1, int(ctl.p['confirm_count'])):
+                reason = 'Waiting for another close ultrasonic echo'
+        elif self._us_contact_stop:
+            if self._contact_cleared(now):
+                self._us_contact_stop = False
+            else:
+                reason = 'Holding after a close ultrasonic return'
+        if reason:
+            self._auto_hold_since = None
+            self._wait_for_sensor('ultrasonic', now, reason, self.p['sensor_wait_timeout_s'])
+            return True
+        if self._waiting_sensor == 'ultrasonic':
+            self._restore_after_sensor_wait('Ultrasonic insertion check restored')
+        return False
+
     def _control(self, now: float):
         hold_since = getattr(self, '_auto_hold_since', None)
         if hold_since is not None and not self._waiting_sensor:
@@ -2522,20 +2734,11 @@ class PalletMission(PalletRecovery, Node):
                 return
         previous_phase = self._ctl.phase
         previous_sidesteps = self._ctl.sidesteps
-        us_fresh = (now - self._us_t) <= self.p['range_stale_s']
-        if self._ctl.phase == self._ctl.LOCK and self._line is not None:
-            e_yaw, e_lat, a = line_errors(*pose, *self._line, self._ctl.p['face_offset_m'])
-            depth = a - self._ctl._a_lock0
-            if depth >= float(self._ctl.p['us_arm_m']) and not us_fresh:
-                self._auto_hold_since = None
-                self._wait_for_sensor(
-                    'ultrasonic', now,
-                    'ultrasonic stale at armed LOCK depth; robot held at zero',
-                    float(self.p['sensor_wait_timeout_s']))
-                return
-        if self._waiting_sensor == 'ultrasonic' and us_fresh:
-            self._restore_after_sensor_wait('Fresh ultrasonic data restored; resuming LOCK')
-        vx, wz, done, fail = self._ctl.step(now, pose, self._line, self._us_count, us_fresh)
+        range_fresh = self._insertion_range_fresh(now)
+        if self._insertion_range_hold(now, pose, range_fresh):
+            return
+        close_votes = self._us_count if self._insertion_echo_ready(now) else 0
+        vx, wz, done, fail = self._ctl.step(now, pose, self._line, close_votes, range_fresh)
 
         # ALIGN has settled the initial heading. Refresh the legacy map->odom
         # reference once, BEFORE any SIDE_TURN command is emitted. A changed
@@ -2643,7 +2846,8 @@ class PalletMission(PalletRecovery, Node):
             prelift_fresh = (self._us_t > 0.0 and
                              0.0 <= now - self._us_t <= self.p['drop_prelift_range_stale_s'])
             range_ok = prelift_fresh and self._us_valid_for_prelift and self._cargo is True
-            clear_to_reposition = us_fresh and self._us_valid_for_prelift and self._us_count == 0
+            clear_to_reposition = (self._insertion_echo_ready(now) and self._us_valid_for_prelift
+                                   and self._us_count == 0)
             nav_idle = self._retrieval_navigation_idle()
             if (stopped and clear_to_reposition and nav_idle
                     and self._line is not None and along <= -float(self._ctl.p['rot_clear_m'])
@@ -2860,9 +3064,7 @@ class PalletMission(PalletRecovery, Node):
         epoch = self._nav_epoch
         self._set_state(HOMING, f'Ve Home ({hx:.2f}, {hy:.2f}, {math.degrees(hyaw):.0f}deg)')
         try:
-            fut = self._nav.send_goal_async(goal)
-            self._nav_pending = fut
-            fut.add_done_callback(lambda future: self._on_home_goal_sent(future, epoch))
+            self._start_nav_leg(goal, lambda f: self._on_home_goal_sent(f, epoch))
         except Exception as exc:
             self._set_state(FAILED, f'Cannot send HOME goal: {exc}')
 
@@ -2884,9 +3086,7 @@ class PalletMission(PalletRecovery, Node):
             self._set_state(FAILED, 'Nav2 tu choi goal Home')
             return
         self._goal_handle = handle
-        result = handle.get_result_async()
-        self._nav_results.append(result)
-        result.add_done_callback(lambda future: self._on_home_result(future, epoch))
+        self._watch_nav_result(handle, lambda f: self._on_home_result(f, epoch))
 
     def _on_home_result(self, future, epoch=None):
         if epoch != self._nav_epoch or self._mode == 'drop':
@@ -2905,12 +3105,12 @@ class PalletMission(PalletRecovery, Node):
         if home is not None and pose is not None:
             d = math.hypot(pose[0] - home[0], pose[1] - home[1])
         if status == GoalStatus.STATUS_SUCCEEDED or \
-                (status != GoalStatus.STATUS_CANCELED and d is not None
+                (status == GoalStatus.STATUS_ABORTED and d is not None
                  and d <= self.p['nav_abort_ok_m']):
             self._begin_lift(0.0, home=True)    # den Home -> ha lift
         elif status == GoalStatus.STATUS_CANCELED:
             self._set_state(STOPPED, 'Nav2 (Home) bi huy')
-        else:
+        elif not self._schedule_nav_retry(status):
             self._set_state(FAILED, f'Ve Home that bai (status={status}, '
                                     f'cach Home {"?" if d is None else f"{d:.2f}"} m)')
 
@@ -3120,9 +3320,7 @@ class PalletMission(PalletRecovery, Node):
             return
         self._goal_handle = handle
         try:
-            result = handle.get_result_async()
-            self._nav_results.append(result)
-            result.add_done_callback(lambda result: self._on_drop_nav_result(result, ctx))
+            self._watch_nav_result(handle, lambda f: self._on_drop_nav_result(f, ctx))
         except Exception as e:
             self._fail_drop_navigation(f'DROP result subscription error: {e}')
 
@@ -3146,6 +3344,8 @@ class PalletMission(PalletRecovery, Node):
         elif status == GoalStatus.STATUS_ABORTED:
             acceptable = self._drop_staging_reached(position_tol=self.p['nav_abort_ok_m'])
         if not acceptable or not self._drop_staging_reached():
+            if not ctx['handoff'] and self._schedule_nav_retry(status):
+                return
             self._fail_drop_navigation(
                 f'DROP staging outside position/yaw tolerance (Nav2 status={status}, '
                 f'error={self._drop_staging_error()})')
@@ -3162,6 +3362,8 @@ class PalletMission(PalletRecovery, Node):
             self._fail_drop_navigation('DROP staging navigation/settle timeout')
             return
         if self._state == NAVIGATING:
+            if self._run_pending_nav_retry(now):
+                return
             if ctx['cancel_at'] is not None:
                 self._halt()
                 if now - ctx['cancel_at'] > float(self.p['drop_stop_timeout_s']):
@@ -3353,7 +3555,7 @@ class PalletMission(PalletRecovery, Node):
                       'insert_cm': insert_cm, 'release_cm': release_cm}
         self._tf_miss = 0
         self._phase_shown = None
-        self._us_count = 0
+        self._reset_insertion_samples()
         self._ins_msg = ''
         msg = (f"DROP o {sid} (tang {lvl}, loai {ctype} theo {src}): nang {insert_cm:.0f} cm khi vao, "
                f"dat o {release_cm:.0f} cm, sieu am dung {self._drop_stop_cm:.1f} cm")
@@ -3368,9 +3570,7 @@ class PalletMission(PalletRecovery, Node):
                                f'evidence={evidence} ack_age={age} {p["insertion_frame"]}={target}')
         self._publish_pose(self.pub_pre, *self._pre)
         try:
-            future = self._nav.send_goal_async(self._staging_goal())
-            self._nav_pending = future
-            future.add_done_callback(lambda future: self._on_drop_goal_sent(future, ctx))
+            self._start_nav_leg(self._staging_goal(), lambda f: self._on_drop_goal_sent(f, ctx))
         except Exception as e:
             self._fail_drop_navigation(f'Cannot send DROP staging goal: {e}')
             return False, self._msg
@@ -3396,7 +3596,7 @@ class PalletMission(PalletRecovery, Node):
         elif nxt == 'retrieval_home_ready':
             self._set_state(IDLE, f'Retrieval lift homed at {h:.1f} cm')
         elif nxt == 'retrieval_insert':
-            self._us_count = 0
+            self._reset_insertion_samples()
             self._phase_shown = None
             self._ctl.resume_converge(time.monotonic(), insertion_only=True)
             self._set_state(INSERTING, f'Retrieval forks ready at {h:.1f} cm; inserting with steering')
@@ -3415,7 +3615,7 @@ class PalletMission(PalletRecovery, Node):
         elif nxt == 'pick_backoff':
             self._begin_backoff()
         elif nxt == 'drop_insert':
-            self._us_count = 0
+            self._reset_insertion_samples()
             self._phase_shown = None
             self._ctl.resume_converge(time.monotonic(), insertion_only=True)
             self._set_state(INSERTING, f'Lift {h:.1f} cm -> tien vao ke')
@@ -3503,6 +3703,8 @@ class PalletMission(PalletRecovery, Node):
             return
         if self._mode == 'drop' and self._state in (NAVIGATING, SETTLING):
             self._drop_staging_tick(now)
+            return
+        if self._state in (NAVIGATING, HOMING) and self._run_pending_nav_retry(now):
             return
         if self._state == NAVIGATING:
             self._handoff_check()

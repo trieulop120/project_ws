@@ -131,8 +131,7 @@ An optional `yaw` rotates the carton on the pallet in radians. For live slots,
 adapter supplies 0.15 m for A slots and 0.40 m for B slots. The original
 camera height remains in metadata and is used when the pallet is represented
 on the floor or carried. With an unknown footprint, the opaque carton uses
-a bounded placeholder. Shelf placeholders contribute no extra cloud
-suppression volume. Detector-selected floor loads use the rendered volume.
+a bounded placeholder. Sensor returns inside a rendered shelf placeholder are filtered at its displayed dimensions. Detector-selected floor loads allow 0.02 m of registration error at the pallet and carton faces.
 
 The viewer checks occupied slot cartons against the rendered shelf plates,
 partitions and posts, using the pallet bottom at the support and the carton
@@ -155,7 +154,7 @@ five open deck boards and three longitudinal runners.
 `system_status.warehouse_view` carries the existing mission and shelf evidence
 with `map_id` and `frame_id`. A selected Retrieval target uses its source slot
 identity where available. A floor target uses an operation-scoped temporary
-ID. Its preview starts from the detector-confirmed map pose and can use a recent /pallet/cargo estimate until the finalized mission height is available. The viewer blends small pose changes during Detect and holds the pose at the mission lock. After confirmed insertion contact the selected pallet and carton follow measured fork travel. The GLB carriage uses the pallet support plane as lift zero. Confirmation attaches that same load to the fork. Final DROP lowering brings it onto the selected shelf support before backoff. Sensor overlap during floor PICKUP uses the displayed pallet/carton volumes without expanding the estimated carton footprint. The bridge tracks confirmed carriage and rack delivery for display only.
+ID. Its preview starts from the detector-confirmed map pose and can use a recent /pallet/cargo estimate until the finalized mission height is available. The viewer blends small pose changes during Detect and holds the pose at the mission lock. After confirmed insertion contact the selected pallet and carton follow measured fork travel. The GLB carriage uses the pallet support plane as lift zero. Confirmation attaches that same load to the fork. Final DROP lowering brings it onto the selected shelf support before backoff. Laser strips are clipped at the scan height. When a load appears, the cloud tracker removes covered observations from its rolling window and updates the visible tracks before the next camera frame. The bridge tracks confirmed carriage and rack delivery for display only.
 After confirmed retrieval release at D_2, the client displays the pallet on the floor for three seconds from confirmation. When the release lacks a measured pose it uses the last valid map transform of the carried load and marks the placement estimated. For rack DROP, completed release transfers ownership to the destination slot, even while the occupancy update is pending. A departed source remains hidden while its sensor still
 reports the pre-pickup full reading. New WebSocket sessions receive the same bridge
 snapshot, and the projection clears on map change. Pallet IDs are display

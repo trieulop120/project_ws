@@ -96,6 +96,23 @@ export function createCloudTracker(options = {}) {
     let lastRun = -Infinity;
     let dirty = false;
     let nextId = 0;
+    let covered = null;
+    let reclassify = false;
+
+    function setCoverage(next) {
+        covered = next;
+        // A pallet can be detected after its faces have already formed a track.
+        // Remove those observations before they can support another cluster.
+        for (const frame of frames) {
+            let kept = 0;
+            for (const point of frame.points) {
+                if (!covered(point[0],point[1],point[2])) frame.points[kept++] = point;
+            }
+            if (kept === frame.points.length) continue;
+            frame.points.length = kept;
+            reclassify = true;
+        }
+    }
 
     function update(message, expectedFrame, now) {
         const {sec, nanosec} = message?.stamp || {};
@@ -108,6 +125,7 @@ export function createCloudTracker(options = {}) {
         const points = message.points.slice(0, MAX_POINTS).filter(point =>
             Array.isArray(point) && point.length === 3 && point.every(Number.isFinite) &&
             point[2] >= config.minZ && point[2] <= config.maxZ &&
+            (!covered || !covered(point[0],point[1],point[2])) &&
             (!config.acceptPoint || config.acceptPoint(point, message.sensor_origin)));
         frames.push({at: now, points});
         dirty = true;
@@ -120,7 +138,7 @@ export function createCloudTracker(options = {}) {
         const remaining = tracks.filter(track => now - track.box.lastSeen < config.ttlMs);
         let changed = remaining.length !== tracks.length;
         tracks = remaining;
-        if (dirty && frames.length && now - lastRun >= config.updateMs) {
+        if (reclassify || (dirty && frames.length && now - lastRun >= config.updateMs)) {
             lastRun = now;
             dirty = false;
             const available = new Set(tracks);
@@ -136,18 +154,23 @@ export function createCloudTracker(options = {}) {
                 }
                 if (!best) {
                     if (tracks.length < MAX_TRACKS) {
-                        tracks.push({id: ++nextId, box, firstSeen: box.lastSeen, stable: false});
+                        tracks.push({id: ++nextId, box});
+                        changed = true;
                     }
                     continue;
                 }
                 available.delete(best);
-                if (box.lastSeen <= best.box.lastSeen) continue;
+                if (!reclassify && box.lastSeen <= best.box.lastSeen) continue;
                 best.box = box;
-                best.stable ||= box.lastSeen - best.firstSeen >= config.updateMs;
-                changed ||= best.stable;
+                changed = true;
+            }
+            if (reclassify) {
+                tracks = tracks.filter(track => !available.has(track));
+                changed = true;
+                reclassify = false;
             }
         }
-        return changed ? tracks.filter(track => track.stable).map(({id, box}) => ({id, ...box})) : null;
+        return changed ? tracks.map(({id, box}) => ({id, ...box})) : null;
     }
 
     function clear() {
@@ -156,7 +179,8 @@ export function createCloudTracker(options = {}) {
         lastStamp = null;
         lastRun = -Infinity;
         dirty = false;
+        reclassify = false;
     }
 
-    return {update, tick, clear, config};
+    return {update, tick, clear, setCoverage, config};
 }
