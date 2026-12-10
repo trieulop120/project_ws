@@ -13,6 +13,7 @@
     <link rel="stylesheet" href="/css/layout.css?v=1.0.18">
     <link rel="stylesheet" href="/css/components.css?v=1.0.38">
     <link rel="stylesheet" href="/css/history.css?v=1.0.1">
+    <link rel="stylesheet" href="/css/analytics.css?v=1.0.1">
 </head>
 <body>
 <div class="app">
@@ -61,6 +62,11 @@
                         <circle cx="12" cy="12" r="10"/>
                         <polyline points="12 6 12 12 16 14"/>
                     </svg>History
+                </a>
+                <a class="nav-item" data-page="analytics" href="#analytics">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path d="M3 3v18h18M6 15l5-5 4 3 6-7"/>
+                    </svg>Analytics
                 </a>
             </div>
         </nav>
@@ -939,6 +945,77 @@
                 </section>
             </div>
         </div>
+        <section class="page" id="page-analytics" aria-label="Analytics">
+            <div class="ana-toolbar panel-card">
+                <div class="ana-toolbar-row">
+                    <div class="ana-button-group" role="group" aria-label="Data view">
+                        <button type="button" class="btn btn-secondary" data-action="live" aria-pressed="true">Live View</button>
+                        <button type="button" class="btn btn-secondary" data-action="recorded" aria-pressed="false">Recorded View</button>
+                    </div>
+                    <div class="ana-record-controls">
+                        <button type="button" class="btn btn-accent" data-action="start" disabled>Start Recording</button>
+                        <button type="button" class="btn btn-secondary" data-action="stop" disabled>Stop Recording</button>
+                    </div>
+                    <div class="ana-record-status" role="status" data-role="recordStatus">Connecting to Analytics…</div>
+                    <button type="button" class="btn btn-secondary ana-theme" data-action="theme" aria-label="Switch to dark mode" title="Switch to dark mode">
+                        <svg data-role="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/></svg>
+                        <svg data-role="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20.8 15.1A9 9 0 0 1 8.9 3.2a9 9 0 1 0 11.9 11.9Z"/></svg>
+                    </button>
+                </div>
+                <div class="ana-toolbar-row" data-role="recordBrowser" hidden>
+                    <label class="ana-field">Recording <select class="form-select" data-role="recordings"><option value="">Select a recording</option></select></label>
+                    <button type="button" class="btn btn-secondary" data-action="more-recordings" hidden>Older recordings</button>
+                    <div class="ana-button-group" aria-label="Recording window">
+                        <button type="button" class="btn btn-secondary" data-action="previous-window">Previous window</button>
+                        <button type="button" class="btn btn-secondary" data-action="next-window">Next window</button>
+                    </div>
+                    <span data-role="windowInfo" class="ana-muted"></span>
+                </div>
+                <div class="ana-toolbar-row">
+                    <details class="ana-menu" data-role="selector">
+                        <summary class="btn btn-secondary">Charts <span data-role="count" class="ana-count"></span></summary>
+                        <div class="ana-popover ana-selector">
+                            <div class="ana-button-group"><button type="button" class="btn btn-secondary" data-action="select-all">Select All</button><button type="button" class="btn btn-secondary" data-action="restore">Restore Default</button></div>
+                            <ul data-role="choices" aria-label="Select and order charts"></ul>
+                        </div>
+                    </details>
+                    <div class="ana-button-group" role="group" aria-label="Display">
+                        <button type="button" class="btn btn-secondary" data-action="charts" aria-pressed="true">Chart View</button>
+                        <button type="button" class="btn btn-secondary" data-action="table" aria-pressed="false">Table View</button>
+                    </div>
+                    <label class="ana-field" data-role="clockControl" hidden>Clock <select class="form-select" data-role="clocks"></select></label>
+                    <div class="ana-button-group" role="group" aria-label="Timeline controls">
+                        <button type="button" class="btn btn-secondary" data-action="follow" aria-pressed="true">Follow Live</button>
+                        <button type="button" class="btn btn-secondary ana-zoom" data-action="zoom-in" aria-label="Zoom in" title="Zoom in">+</button>
+                        <button type="button" class="btn btn-secondary ana-zoom" data-action="zoom-out" aria-label="Zoom out" title="Zoom out">−</button>
+                        <button type="button" class="btn btn-secondary" data-action="reset">Reset Zoom</button>
+                        <button type="button" class="btn btn-secondary" data-action="pan" aria-pressed="false" title="Pan by dragging a plot">Pan</button>
+                    </div>
+                    <div class="ana-button-group ana-tail">
+                        <button type="button" class="btn btn-secondary" data-action="clear">Clear View</button>
+                        <details class="ana-menu ana-export" data-role="exportMenu">
+                            <summary class="btn btn-secondary">Export</summary>
+                            <div class="ana-popover">
+                                <div class="ana-button-group"><button type="button" class="btn btn-secondary" data-action="csv" disabled>CSV</button><button type="button" class="btn btn-secondary" data-action="xlsx" disabled>XLSX</button></div>
+                                <label class="ana-field">PNG preset <select class="form-select" data-role="preset"><option value="standard">Standard</option><option value="publication">Publication</option></select></label>
+                                <label class="ana-field">Resolution <select class="form-select" data-role="resolution"><option value="2">2×</option><option value="3">3×</option></select></label>
+                                <button type="button" class="btn btn-secondary" data-action="png-all">PNG · Selected charts</button>
+                            </div>
+                        </details>
+                    </div>
+                </div>
+            </div>
+            <div class="ana-notice" data-role="notice" role="status" hidden></div>
+            <div class="ana-section-head">
+                <div><h2 data-role="viewTitle">Live telemetry</h2><div class="ana-muted" data-role="context"></div></div>
+                <div class="ana-head-actions">
+                    <span class="ana-muted" title="Verified describes provenance, not absolute measurement accuracy.">Verified describes provenance.</span>
+                    <button type="button" class="btn btn-secondary" data-action="grid" hidden>Back to Grid</button>
+                </div>
+            </div>
+            <div class="ana-grid" data-role="grid"></div>
+            <div class="ana-tables" data-role="tables" hidden></div>
+        </section>
     </div>
 </div>
 
@@ -1015,9 +1092,9 @@
     </div>
 </div>
 
-<script src="/js/overview.js?v=1.0.19"></script>
+<script src="/js/overview.js?v=1.0.21"></script>
 <script src="/js/state.js?v=1.0.29"></script>
-<script src="/js/ros_connection.js?v=1.0.29"></script>
+<script src="/js/ros_connection.js?v=1.0.30"></script>
 <script src="/js/route_node_style.js?v=1.0.0"></script>
 <script src="/js/map.js?v=1.0.23"></script>
 <script src="/js/slam.js?v=1.0.16"></script>
@@ -1027,7 +1104,7 @@
 <script src="/js/rack_retrieval.js?v=1.0.12"></script>
 <script src="/js/llm_voice.js?v=1.0.4"></script>
 <script src="/js/map_route.js?v=1.0.16"></script>
-<script src="/js/app.js?v=1.0.18"></script>
+<script src="/js/app.js?v=1.0.20"></script>
 <script src="/js/history.js?v=1.0.1"></script>
 </body>
 </html>

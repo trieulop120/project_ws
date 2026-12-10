@@ -73,6 +73,7 @@ from amr_mission_manager.detector_args import with_cargo_classes
 from amr_mission_manager.aruco_route_gate import placement_leg
 from amr_mission_manager.pallet_recovery import PalletRecovery, finite_pose
 from amr_mission_manager.nav_retry import NAV_RETRY_DELAY_S, NAV_RETRY_LIMIT
+from amr_mission_manager.alignment_telemetry import AlignmentTelemetry
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from action_msgs.srv import CancelGoal
@@ -155,10 +156,17 @@ DEFAULTS = {
     # hieu chinh he thong (khung pallet: +x vao pallet, +y trai)
     'pallet_lat_offset_m': 0.0,     # Positive shifts the target left in the pallet frame.
     'pallet_yaw_offset_deg': 0.0,   # Positive turns the target left.
+    # Additional PICK trim for a pallet facing the robot within 10 degrees.
+    'pick_frontal_lat_offset_m': 0.02,
+    'pick_frontal_yaw_offset_deg': 0.0,
+    'pick_frontal_right_lat_offset_m': -0.03,
+    'pick_frontal_right_yaw_offset_deg': 3.0,
     # Additional PICK trim at 45 degrees of skew. Lateral values use pallet +Y (left).
     'pick_right_skew_lat_m': 0.0,
     'pick_left_skew_lat_m': 0.0,
     'pick_skew_yaw_trim_deg': 0.0,  # Extra turn towards the detected pallet heading.
+    'pick_sharp_right_lat_offset_m': -0.025,  # Additional PICK shift for yaw below -35 degrees.
+    'pick_sharp_left_lat_offset_m': 0.025,    # Additional PICK shift for yaw above +35 degrees.
     'face_offset_m': 0.0,           # vi tri mat truoc so voi diem detector, doc +X
     # Hieu chinh LECH DO NGHIENG: detector lay tia qua pixel TAM OBB nhung do sau = percentile
     # (gan nhat) -> khi pallet nghieng, diem bi keo ve phia xe va lech ngang cung chieu nghieng.
@@ -303,6 +311,8 @@ DEFAULTS = {
     # Observation alignment is local to the selected Nav2 stance, not D_1.
     'retrieval_align_max_offset_m': 0.20,
     'retrieval_stage_m': 0.65,      # base_footprint -> detected pallet face
+    'retrieval_rot_clear_m': 0.54,  # Minimum clearance for retrieval pick handoff and alignment.
+    'retrieval_insert_yaw_offset_deg': 0.0,  # Positive turns the target left.
     'retrieval_nav_position_tol_m': 0.10,
     'retrieval_nav_timeout_s': 180.0,
     'retrieval_stop_timeout_s': 10.0,
@@ -826,6 +836,7 @@ class PalletMission(PalletRecovery, Node):
         # ---------------- State ----------------
         self._session_id = uuid.uuid4().hex
         self._operation_id = 0
+        self._alignment_telemetry = AlignmentTelemetry()
         self._visual_release = None
         self._resume_operation_id = None
         self._last_resumed_checkpoint_id = 0
@@ -1088,6 +1099,14 @@ class PalletMission(PalletRecovery, Node):
             s = self._samples[-1]
             live = {'x': round(s[1], 3), 'y': round(s[2], 3),
                     'yaw_deg': round(math.degrees(s[3]), 1)}
+        sampling_ready = False
+        if live:
+            est, _ = estimate_pallet(
+                list(self._samples), time.monotonic(), self.p['final_window_s'],
+                int(self.p['min_samples']), self.p['max_sample_age_s'],
+                self.p['max_pos_std_m'], self.p['max_yaw_std_deg'])
+            sampling_ready = bool(est and (est['stable'] or not self.p['require_stable'])
+                                  and self._cargo_estimate()[1] is not None)
         lift = self._lift_height_now()
         err = None
         if self._state in (ALIGNING, INSERTING, AUTO_RECOVERING, WAITING_FOR_SENSOR):
@@ -1098,7 +1117,7 @@ class PalletMission(PalletRecovery, Node):
                    'yaw_map_deg': None if my is None else round(my, 1)}
         d = {'session_id': self._session_id, 'operation_id': self._operation_id,
              'last_resumed_checkpoint_id': self._last_resumed_checkpoint_id, 'state': self._state, 'msg': self._msg, 'samples': len(self._samples),
-             'live': live, 'pallet': pallet, 'pre': pre, 'us_cm': us,
+             'sampling_ready': sampling_ready, 'live': live, 'pallet': pallet, 'pre': pre, 'us_cm': us,
              'us_count': self._us_count if self._recent_echo(time.monotonic()) else 0,
              'us_fresh': us_fresh,
              'recent_echo_cm': round(self._us_echoes[-1][1], 1) if self._recent_echo(time.monotonic()) else None,
@@ -1137,6 +1156,10 @@ class PalletMission(PalletRecovery, Node):
         if release and release['operation_id'] == self._operation_id:
             d['visual_release'] = {**release, 'age_s': time.monotonic() - release['at']}
             del d['visual_release']['at']
+        d['analytics'] = self._alignment_telemetry.snapshot(
+            (self._session_id, self._operation_id), self.p['insertion_frame'], self.p['base_frame'],
+            self._line, self._ctl.p, self._state in (ALIGNING, INSERTING, AUTO_RECOVERING),
+            self._waiting_sensor, self._ctl.phase, self._ctl.align_only)
         m = String()
         m.data = json.dumps(d)
         self.pub_status.publish(m)
@@ -1490,6 +1513,7 @@ class PalletMission(PalletRecovery, Node):
             res.success = False
             res.message = 'no fresh slot-matched retrieval pose'
             return res
+        self._reload_params(recompute_stage=False)
         error = self._retrieval_pick_navigation_error()
         if error:
             res.success, res.message = False, error
@@ -1506,11 +1530,20 @@ class PalletMission(PalletRecovery, Node):
         if not all(math.isfinite(v) for v in (x, y, z, yaw)):
             res.success, res.message = False, 'invalid detected retrieval pose'
             return res
+        yaw_offset_deg = float(self.get_parameter('retrieval_insert_yaw_offset_deg').value)
+        if not math.isfinite(yaw_offset_deg):
+            res.success, res.message = False, 'invalid retrieval insertion yaw offset'
+            return res
+        detected_yaw = yaw
+        yaw = norm_angle(detected_yaw + math.radians(yaw_offset_deg))
         ins = self._map_to_ins(x, y, yaw)
         if ins is None:
             res.success = False
             res.message = 'cannot transform selected pallet pose from map to odom'
             return res
+        self.get_logger().info(
+            f'Retrieval {slot.id} yaw in map: detected={math.degrees(detected_yaw):+.1f} deg, '
+            f'offset={yaw_offset_deg:+.1f} deg, target={math.degrees(yaw):+.1f} deg')
 
         self._retrieval_mode = True
         self._retrieval_align_only = False
@@ -1543,12 +1576,13 @@ class PalletMission(PalletRecovery, Node):
 
     def _retrieval_pick_navigation_error(self):
         """Preflight without changing the previously completed observation step."""
-        for key in ('retrieval_nav_position_tol_m', 'retrieval_nav_timeout_s', 'retrieval_stop_timeout_s'):
+        for key in ('retrieval_nav_position_tol_m', 'retrieval_nav_timeout_s',
+                    'retrieval_stop_timeout_s', 'retrieval_rot_clear_m'):
             value = float(self.p[key])
             if not math.isfinite(value) or value <= 0.0:
                 return f'Invalid retrieval navigation parameter: {key}'
         stage = float(self.p['retrieval_stage_m'])
-        if (not math.isfinite(stage) or stage < float(self.p['rot_clear_m']) + 0.03
+        if (not math.isfinite(stage) or stage < float(self.p['retrieval_rot_clear_m']) + 0.03
                 or stage <= float(self.p['fork_front_m']) + float(self.p['gate_margin_m'])):
             return 'Retrieval staging is too close for rotation/gate clearance'
         if not self._nav.server_is_ready():
@@ -1634,7 +1668,7 @@ class PalletMission(PalletRecovery, Node):
                 <= float(self.p['retrieval_nav_position_tol_m']) + 1e-9
                 and abs(math.degrees(norm_angle(mapped[2] - self._pre[2])))
                 <= float(self.p['drop_start_yaw_deg'])
-                and -along >= float(self.p['rot_clear_m']))
+                and -along >= float(self.p['retrieval_rot_clear_m']))
 
     def _on_retrieval_pick_nav_result(self, future, ctx):
         if self._retrieval_pick_nav is not ctx or self._state != NAVIGATING:
@@ -2106,6 +2140,11 @@ class PalletMission(PalletRecovery, Node):
             if tf.header.stamp.sec != 0 and age > self.p['tf_stale_s']:
                 return None
         t, q = tf.transform.translation, tf.transform.rotation
+        if check_stale and (parent, child) == (self.p['insertion_frame'], self.p['base_frame']):
+            header = tf.header
+            self._alignment_telemetry.tf_input = (
+                header.stamp.sec * 1_000_000_000 + header.stamp.nanosec,
+                header.frame_id, tf.child_frame_id, (q.x, q.y, q.z, q.w))
         return t.x, t.y, yaw_from_quat(q)
 
     def _robot_pose(self, frame: str):
@@ -2244,18 +2283,23 @@ class PalletMission(PalletRecovery, Node):
                                        f'bu detector: truoc {xb:.3f},{yb:.3f} -> sau {xb2:.3f},{yb2:.3f} (khung xe)')
             self._calib = (yb2, phi)
             phi_deg = math.degrees(phi)
-            # The near-straight trial was at 5 degrees and the two skewed
-            # trials at +45 and -49 degrees. Blend between them and cap the trim.
+            # Ramp the skew trim from 5 to 45 degrees and cap it there.
             weight = clamp((abs(phi_deg) - 5.0) / (45.0 - 5.0), 0.0, 1.0)
             trim_key = 'pick_right_skew_lat_m' if phi < 0 else 'pick_left_skew_lat_m'
             lat_offset += weight * self.p[trim_key]
             yaw_offset_deg += (weight if phi >= 0 else -weight) * self.p['pick_skew_yaw_trim_deg']
-            if phi_deg < 0.0:
-                # Ramp in through 1 degree and taper out from 5 to 15 degrees.
-                right_skew_deg = -phi_deg
-                right_weight = min(right_skew_deg, 1.0)
-                frontal_weight = clamp((15.0 - right_skew_deg) / 10.0, 0.0, 1.0)
-                yaw_offset_deg -= 5.0 * right_weight * frontal_weight
+            # Keep the exact thresholds stable across floating-point frame conversions.
+            if abs(phi_deg) <= 10.0 + 1e-9:
+                if yb2 < -0.10 - 1e-9:
+                    lat_offset += self.p['pick_frontal_right_lat_offset_m']
+                    yaw_offset_deg += self.p['pick_frontal_right_yaw_offset_deg']
+                else:
+                    lat_offset += self.p['pick_frontal_lat_offset_m']
+                    yaw_offset_deg += self.p['pick_frontal_yaw_offset_deg']
+            elif phi_deg < -35.0 - 1e-9:
+                lat_offset += self.p['pick_sharp_right_lat_offset_m']
+            elif phi_deg > 35.0 + 1e-9:
+                lat_offset += self.p['pick_sharp_left_lat_offset_m']
 
         # ---- bu sai so he thong ----
         x, y, yaw = apply_offsets(est['x'], est['y'], est['yaw'],
@@ -2535,8 +2579,12 @@ class PalletMission(PalletRecovery, Node):
         self._rack_trim_frame = None
         self._line = stored
         self._mode = 'pick'
-        stage = float(self.p['retrieval_stage_m']) if self._retrieval_mode else self.stage_m
-        self._ctl = ApproachController(self.p, stage)
+        params = self.p
+        stage = self.stage_m
+        if self._retrieval_mode:
+            params = {**self.p, 'rot_clear_m': self.p['retrieval_rot_clear_m']}
+            stage = float(self.p['retrieval_stage_m'])
+        self._ctl = ApproachController(params, stage)
         self._reset_insertion_samples()
         self._tf_miss = 0
         self._phase_shown = None
@@ -2712,8 +2760,12 @@ class PalletMission(PalletRecovery, Node):
                 if value is not None:
                     setattr(self._ctl, key, value + paused)
             self._auto_hold_since = now
+        telemetry = self._alignment_telemetry
+        telemetry.tf_input = None
         pose = self._robot_pose(self.p['insertion_frame'])
+        tf_input = telemetry.tf_input
         if pose is None:
+            telemetry.invalidate('tf_unavailable')
             self._tf_miss += 1
             tf_timeout = float(self.p['tf_miss_max']) / 20.0
             self._auto_hold_since = None
@@ -2728,6 +2780,7 @@ class PalletMission(PalletRecovery, Node):
             # follow a large map-trim/odometry displacement into another column.
             error = self._retrieval_alignment_error(pose)
             if error:
+                telemetry.invalidate('retrieval_stance_unavailable')
                 self._halt()
                 self._auto_hold_since = now
                 self._set_state(AUTO_RECOVERING, error + '; waiting for a valid stationary stance')
@@ -2736,9 +2789,14 @@ class PalletMission(PalletRecovery, Node):
         previous_sidesteps = self._ctl.sidesteps
         range_fresh = self._insertion_range_fresh(now)
         if self._insertion_range_hold(now, pose, range_fresh):
+            telemetry.invalidate('waiting_for_ultrasonic')
             return
         close_votes = self._us_count if self._insertion_echo_ready(now) else 0
         vx, wz, done, fail = self._ctl.step(now, pose, self._line, close_votes, range_fresh)
+        telemetry.evaluated(
+            (self._session_id, self._operation_id), self.p['insertion_frame'], self.p['base_frame'],
+            self._line, self._ctl.p, pose, self._ctl.err, previous_phase, self._ctl.phase,
+            self.get_clock().now().nanoseconds, tf_input, tf_max_age_s=self.p['tf_stale_s'])
 
         # ALIGN has settled the initial heading. Refresh the legacy map->odom
         # reference once, BEFORE any SIDE_TURN command is emitted. A changed
@@ -3190,34 +3248,32 @@ class PalletMission(PalletRecovery, Node):
 
     # ---- phan loai hang ----
     def _classify_cargo(self):
+        self._cargo_class, self._cargo_type, self._cargo_h, self._cargo_why = self._cargo_estimate()
+
+    def _cargo_estimate(self):
         """Chot class hop tu cac mau /pallet/cargo trong cua so cuoi. Khong du/khong dong y -> 'unknown'."""
-        self._cargo_class, self._cargo_type, self._cargo_h = 'unknown', None, None
         s = list(self._cargo_samples)
         if not s:
-            self._cargo_why = 'detector chua gui /pallet/cargo'
-            return
+            return 'unknown', None, None, 'detector chua gui /pallet/cargo'
         t_last = s[-1][0]
         if time.monotonic() - t_last > float(self.p['max_sample_age_s']):
-            self._cargo_why = 'mau cargo cuoi qua cu'
-            return
-        win = [x for x in s if x[0] >= t_last - float(self.p['final_window_s'])]
-        known = [x for x in win if x[1] in CARGO_TYPE_BY_CLASS]
+            return 'unknown', None, None, 'mau cargo cuoi qua cu'
+        pose_time = self._samples[-1][0] if self._samples else t_last
+        cutoff = max(pose_time, t_last) - float(self.p['final_window_s'])
+        win = [x for x in s if x[0] >= cutoff]
+        known = [x for x in win if x[1] in CARGO_TYPE_BY_CLASS
+                 and x[2] is not None and math.isfinite(x[2]) and x[2] > 0]
         if len(known) < int(self.p['cargo_min_samples']):
-            self._cargo_why = f'chi {len(known)}/{int(self.p["cargo_min_samples"])} mau co do cao hop le'
-            return
+            return 'unknown', None, None, f'chi {len(known)}/{int(self.p["cargo_min_samples"])} mau co do cao hop le'
         counts = {}
         for x in known:
             counts[x[1]] = counts.get(x[1], 0) + 1
         best = max(counts, key=counts.get)
         frac = counts[best] / float(len(known))
         if frac < float(self.p['cargo_agree_frac']):
-            self._cargo_why = f'cac mau khong dong y ({counts})'
-            return
+            return 'unknown', None, None, f'cac mau khong dong y ({counts})'
         hs = [x[2] for x in known if x[1] == best and x[2] is not None]
-        self._cargo_class = best
-        self._cargo_type = CARGO_TYPE_BY_CLASS[best]
-        self._cargo_h = float(np.median(hs)) if hs else None
-        self._cargo_why = ''
+        return best, CARGO_TYPE_BY_CLASS[best], float(np.median(hs)) if hs else None, ''
 
     def _cargo_text(self) -> str:
         if self._cargo_type is None:

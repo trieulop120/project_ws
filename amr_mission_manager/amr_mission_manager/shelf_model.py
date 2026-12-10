@@ -234,15 +234,9 @@ class ShelfModel:
                       f'"co hàng"; "empty"/"unknown" deu kho lay): {", ".join(skips)}')
 
     def retrieval_height_m(self, slot_id: str):
-        """Return the provisional pallet reference height for manual retrieval."""
+        """Expected map Z of the detected pallet for retrieval at each physical level."""
         level = self.slot_level.get(str(slot_id).upper())
-        level_cfg = self.levels.get(level, self.levels.get(str(level), {}))
-        if not level_cfg or 'release_lift_cm' not in level_cfg:
-            return None
-        # Candidate pose z is the pallet face center; release_lift_cm is the
-        # fork/support plane.
-        center_offset = float(self.retrieval.get('pallet_center_offset_m', 0.10))
-        return float(level_cfg['release_lift_cm']) / 100.0 + center_offset
+        return {'1': 0.20, '2': 0.55}.get(str(level))
 
     def retrieval_pose_match(self, slot_id: str, pallet_pose,
                              shelf_front_pose) -> tuple:
@@ -264,15 +258,9 @@ class ShelfModel:
             return False, f'{slot.id}: non-finite pallet or rack pose'
         dx, dy = px - fx, py - fy
         c, s = math.cos(fyaw), math.sin(fyaw)
-        local_x = c * dx + s * dy
         local_y = -s * dx + c * dy
         expected_y = self._slot_local_y(slot)
         cfg = self.retrieval
-        depth_min = float(cfg.get('normal_min_m', 0.0))
-        depth_max = float(cfg.get('normal_max_m', 0.90))
-        if not depth_min <= local_x <= depth_max:
-            return False, (f'{slot.id}: pallet outside rack depth window '
-                           f'(x={local_x:.3f} m, expected {depth_min:.3f}–{depth_max:.3f} m)')
         if abs(local_y - expected_y) > float(cfg.get('lateral_tolerance_m', 0.24)):
             return False, f'{slot.id}: pallet does not align with selected column (dy={local_y - expected_y:+.3f} m)'
         if abs(pz - expected_z) > float(cfg.get('height_tolerance_m', 0.14)):

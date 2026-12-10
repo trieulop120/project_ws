@@ -38,6 +38,7 @@ from tf2_ros import (Buffer, StaticTransformBroadcaster, TransformBroadcaster,
 from aruco_b1_package.anchor_policy import (
     ObservationWindow, acknowledgement_matches, bounded_pose_update,
     compose_pose, correction_reason, inverse_pose, map_odom_from_marker)
+from aruco_b1_package.analytics_telemetry import ArucoTelemetry
 
 
 def quat_matrix(q):
@@ -272,6 +273,7 @@ class ArucoB1Localizer(Node):
         self.static_map_slot = None
         self.static_tf_conflict = False
         self.pending_anchor = None
+        self._analytics = ArucoTelemetry(self.map_frame, self.base_frame)
         self.pending_amcl_ack = None
         self.last_attempt_stamp = 0.0
         self.retry_block_until = -1e30
@@ -378,10 +380,15 @@ class ArucoB1Localizer(Node):
         self.last_quality = {}
         self.last_found_wall = -1e30
         if self.pending_anchor is None or self.pending_anchor['placement'] is None:
+            pending = self.pending_anchor
             self.pending_anchor = None
             self.pending_amcl_ack = None
             self.last_anchor_result = 'mission_disabled'
+            if pending is not None:
+                self._analytics.finish(pending.get('analytics_attempt_id'), 'rejected',
+                                       self.get_clock().now().nanoseconds, reason='mission_gate_reset')
         self.mission_gate_effective = False
+        self._analytics.gate_cleared()
 
     def on_route(self, msg):
         route = msg.data
@@ -500,7 +507,8 @@ class ArucoB1Localizer(Node):
         if acknowledgement_matches(amcl_pose, before, desired,
                                    gp('anchor_ack_xy_m'), gp('anchor_ack_yaw_deg')):
             self.last_correction_wall = time.monotonic()
-            self.last_correction_ros_time = self.get_clock().now().nanoseconds * 1e-9
+            ack_observed_ns = self.get_clock().now().nanoseconds
+            self.last_correction_ros_time = ack_observed_ns * 1e-9
             retry_interval = (gp('moving_anchor_retry_interval_s')
                               if pending['bounded'] else gp('anchor_retry_interval_s'))
             if placement is not None:
@@ -513,6 +521,8 @@ class ArucoB1Localizer(Node):
             self.last_anchor_result = 'accepted_bounded_step' if pending['bounded'] else 'accepted'
             self.pending_anchor = None
             self.pending_amcl_ack = None
+            self._analytics.finish(pending.get('analytics_attempt_id'), 'acknowledged',
+                                   ack_observed_ns, ack_stamp=msg.header.stamp)
             self.get_logger().info(f"ArUco AMCL ACK leg={pending['leg']} stamp={stamp:.6f}")
             self.status(force=True, state='amcl_ack')
 
@@ -522,8 +532,9 @@ class ArucoB1Localizer(Node):
             self.get_logger().warn(message)
             self.last_error_wall = now
 
-    def status(self, force=False, **data):
+    def status(self, force=False, *, analytics_image_stamp=None, **data):
         now = time.monotonic()
+        self._analytics.observe_status(data.get('state'), analytics_image_stamp)
         if not force and now-self.last_status_wall < 0.4:
             return
         self.last_status_wall = now
@@ -565,6 +576,7 @@ class ArucoB1Localizer(Node):
         data.setdefault('last_correction_time', None if self.last_correction_wall is None
                         else self.last_correction_ros_time)
         data.setdefault('amcl', self.last_anchor_result)
+        data['analytics'] = self._analytics.snapshot()
         out.data = json.dumps(data, ensure_ascii=False)
         self.status_pub.publish(out)
 
@@ -787,6 +799,7 @@ class ArucoB1Localizer(Node):
                 break
 
         if selected is None:
+            waiting_stamp = self.image_queue[-1].header.stamp if self.image_queue else None
             while self.image_queue:
                 oldest = self.image_queue[0]
                 stamp_s = oldest.header.stamp.sec + oldest.header.stamp.nanosec * 1e-9
@@ -797,7 +810,7 @@ class ArucoB1Localizer(Node):
                 self.frames_tf_expired += 1
             self.frames_waiting_for_tf += 1
             self.last_anchor_result = 'waiting_image_time_tf'
-            self.status(state='waiting_image_time_tf', hz=hz)
+            self.status(state='waiting_image_time_tf', hz=hz, analytics_image_stamp=waiting_stamp)
             return
 
         selected_key = (selected.header.stamp.sec, selected.header.stamp.nanosec)
@@ -813,7 +826,7 @@ class ArucoB1Localizer(Node):
         try:
             if self.K is None:
                 bgr = self.bridge.imgmsg_to_cv2(selected, desired_encoding='bgr8')
-                self.status(state='waiting_camera_info', hz=hz)
+                self.status(state='waiting_camera_info', hz=hz, analytics_image_stamp=selected.header.stamp)
                 self._publish_debug_image(bgr, selected.header,
                                           'SEARCHING - WAITING CAMERA INFO')
                 return
@@ -830,18 +843,21 @@ class ArucoB1Localizer(Node):
             self.detected = False
             self.confirmed = False
             self.last_anchor_result = 'stale_image'
-            self.status(state='stale_image', hz=hz, sample_age_s=round(age, 3))
+            self.status(state='stale_image', hz=hz, sample_age_s=round(age, 3),
+                        analytics_image_stamp=msg.header.stamp)
             return
         if self.info_size != (int(msg.width), int(msg.height)):
             self.warn_throttled('CameraInfo resolution does not match RGB image')
             self.observations.clear()
             self.confirmed = False
+            self._analytics.observe('marker_unknown', 'camera_info_resolution_mismatch', msg.header.stamp)
             return
         camera_frame = msg.header.frame_id or self.info_frame
         if self.info_frame and camera_frame != self.info_frame:
             self.warn_throttled('RGB image frame does not match RGB CameraInfo frame')
             self.observations.clear()
             self.confirmed = False
+            self._analytics.observe('marker_unknown', 'camera_info_frame_mismatch', msg.header.stamp)
             return
         bgr = None
         try:
@@ -858,17 +874,19 @@ class ArucoB1Localizer(Node):
                 if now-self.last_found_wall > float(self.get_parameter('track_hold_s').value):
                     self.observations.clear()
                     self.confirmed = False
-                self.status(state='searching', hz=hz)
+                self.status(state='searching', hz=hz, analytics_image_stamp=msg.header.stamp)
                 self._publish_debug_image(bgr, msg.header, 'SEARCHING')
                 return
             self.detected = True
+            self._analytics.marker_seen()
             if self.placement_anchor and self.placement_anchor['state'] == 'no_marker':
                 self.placement_anchor['state'] = 'marker_seen'
             self.last_frame_stamp = image_stamp
             side = float(np.mean(np.linalg.norm(corners-np.roll(corners,-1,axis=0),axis=1)))
             if side < float(self.get_parameter('min_edge_px').value):
                 self.confirmed = False
-                self.status(state='marker_too_small', hz=hz, edge_px=round(side,1))
+                self.status(state='marker_too_small', hz=hz, edge_px=round(side,1),
+                            analytics_image_stamp=msg.header.stamp)
                 self._publish_debug_image(bgr, msg.header, 'SEARCHING - MARKER TOO SMALL')
                 return
             self.last_found_wall = now
@@ -876,7 +894,8 @@ class ArucoB1Localizer(Node):
             if marker_pose is None:
                 self.confirmed = False
                 debug = self._draw_marker(bgr, corners, None)
-                self.status(state='geometry_rejected', hz=hz, edge_px=round(side,1))
+                self.status(state='geometry_rejected', hz=hz, edge_px=round(side,1),
+                            analytics_image_stamp=msg.header.stamp)
                 self._publish_debug_image(debug, msg.header, 'CONFIRMING - PNP REJECTED')
                 return
             debug = self._draw_marker(
@@ -884,7 +903,8 @@ class ArucoB1Localizer(Node):
             estimate_raw = self.candidate(marker_pose, camera_frame, msg.header.stamp)
             if estimate_raw is None:
                 self.confirmed = False
-                self.status(state='geometry_rejected', hz=hz, edge_px=round(side,1))
+                self.status(state='geometry_rejected', hz=hz, edge_px=round(side,1),
+                            analytics_image_stamp=msg.header.stamp)
                 self._publish_debug_image(debug, msg.header, 'CONFIRMING - GEOMETRY REJECTED')
                 return
             error, x, y, yaw, z, roll_deg, pitch_deg, tilt, _, _ = estimate_raw
@@ -895,11 +915,12 @@ class ArucoB1Localizer(Node):
             map_odom = map_odom_from_marker((x, y, yaw), odom_at_image)
             if not self.observations.add(image_stamp, *map_odom, error):
                 self.last_anchor_result = 'duplicate_or_invalid_timestamp'
-                self.status(state='timestamp_rejected', hz=hz)
+                self.status(state='timestamp_rejected', hz=hz, analytics_image_stamp=msg.header.stamp)
                 return
             est = self.stable(ros_now)
             if est is None:
                 self.status(state='confirming', hz=hz, n=len(self.observations.samples), rmse_px=round(error,3),
+                            analytics_image_stamp=msg.header.stamp,
                             z_residual_m=round(z,3), roll_deg=round(roll_deg,2),
                             pitch_deg=round(pitch_deg,2), tilt_deg=round(tilt,1))
                 self._publish_debug_image(
@@ -927,6 +948,7 @@ class ArucoB1Localizer(Node):
             self.tf_broadcaster.sendTransform(tf_msg)
             self._publish_comparison(x2, y2, yaw2, msg.header.stamp)
             anchor_state = self._maybe_update_amcl(result, now)
+            self._analytics.decision(anchor_state, msg.header.stamp)
             self.status(state='stable', hz=hz, x=round(x2,3), y=round(y2,3),
                         z_residual_m=round(z,3), roll_deg=round(roll_deg,2),
                         pitch_deg=round(pitch_deg,2), yaw_deg=round(math.degrees(yaw2),2),
@@ -939,12 +961,14 @@ class ArucoB1Localizer(Node):
             # its exact-time TF is available. Do not spam warnings.
             self.last_anchor_result = 'waiting_image_time_tf'
             self.frames_waiting_for_tf += 1
-            self.status(state='waiting_image_time_tf', hz=hz)
+            self.status(state='waiting_image_time_tf', hz=hz, analytics_image_stamp=msg.header.stamp)
         except Exception as exc:
             self.warn_throttled('ArUco B1 error: %s: %s' % (type(exc).__name__, exc))
             self.confirmed = False
             self.last_anchor_result = (str(exc) if str(exc) == 'fixed_marker_tf_unavailable'
                                        else 'tf_or_geometry_error')
+            self._analytics.observe('tf_unavailable' if str(exc) == 'fixed_marker_tf_unavailable'
+                                    else 'marker_rejected', self.last_anchor_result, msg.header.stamp)
             if bgr is not None:
                 self._publish_debug_image(bgr, msg.header, 'SEARCHING - TF/GEOMETRY UNAVAILABLE')
 
@@ -952,13 +976,16 @@ class ArucoB1Localizer(Node):
         if (self.pending_anchor is not None and
                 now - self.pending_anchor['sent_wall'] >
                 float(self.get_parameter('anchor_ack_timeout_s').value)):
-            placement = self.pending_anchor['placement']
+            pending = self.pending_anchor
+            placement = pending['placement']
             if placement is not None:
                 placement['state'] = 'ack_timeout'
             self.pending_anchor = None
             self.pending_amcl_ack = None
             self.last_anchor_result = 'amcl_ack_timeout'
             self.retry_block_until = now + float(self.get_parameter('anchor_retry_interval_s').value)
+            self._analytics.finish(pending.get('analytics_attempt_id'), 'timeout',
+                                   self.get_clock().now().nanoseconds, reason='amcl_ack_timeout')
             self.status(force=True, state='amcl_ack_timeout')
 
     def _maybe_update_amcl(self, pose, now):
@@ -1126,15 +1153,18 @@ class ArucoB1Localizer(Node):
             placement = self.placement_anchor = {
                 'leg': self.route, 'state': 'pending', 'image_stamp': image_stamp,
                 'map_frame': self.map_frame, 'odom_frame': self.odom_frame}
+        request_ns = self.get_clock().now().nanoseconds
         self.pending_anchor = {
             'leg': self.route, 'placement': placement,
             'sent_wall': now,
-            'sent_ros': self.get_clock().now().nanoseconds * 1e-9,
+            'sent_ros': request_ns * 1e-9,
             'map_odom': requested_map_odom,
             'old_map_odom': map_odom_amcl,
             'moving': moving,
             'bounded': bounded,
         }
+        self.pending_anchor['analytics_attempt_id'] = self._analytics.request(
+            pose.header.stamp, request_ns, update.header.stamp)
         self.last_anchor_mode = mode
         self.last_requested_xy_m = step_actual_xy
         self.last_requested_yaw_deg = step_actual_yaw
@@ -1195,18 +1225,24 @@ class ArucoB1Localizer(Node):
         try:
             T_map_amcl = self.matrix_tf(self.map_frame, self.base_frame, image_stamp)
         except Exception as exc:
-            self.status(state='aruco_valid_amcl_tf_unavailable', error=str(exc))
+            self.status(state='aruco_valid_amcl_tf_unavailable', error=str(exc), analytics_image_stamp=image_stamp)
             return
         delta_x = aruco_x - float(T_map_amcl[0, 3])
         delta_y = aruco_y - float(T_map_amcl[1, 3])
         delta_yaw = math.degrees(angle_diff(aruco_yaw, yaw_of(T_map_amcl[:3, :3])))
+        error_xy = math.hypot(delta_x, delta_y)
+        if math.isfinite(error_xy) and math.isfinite(delta_yaw):
+            self._analytics.observe('marker_valid', stamp=image_stamp)
+        else:
+            self._analytics.observe('tf_unavailable', 'invalid_comparison', image_stamp)
         out = String()
         out.data = json.dumps({
             'stamp': {'sec': image_stamp.sec, 'nanosec': image_stamp.nanosec},
             'delta_x': delta_x,
             'delta_y': delta_y,
             'delta_yaw': delta_yaw,
-            'error_xy': math.hypot(delta_x, delta_y),
+            'error_xy': error_xy,
+            'analytics': self._analytics.snapshot(),
         })
         self.comparison_pub.publish(out)
 

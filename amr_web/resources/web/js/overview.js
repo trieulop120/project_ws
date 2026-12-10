@@ -27,14 +27,15 @@ function updateBattery(d) {
     const pct = document.getElementById('cardBatteryPercent');
     if (!fill || !pct) return;
 
-    if (d.percentage != null) {
-        fill.style.width = d.percentage + '%';
-        pct.textContent = d.percentage.toFixed(0) + '%';
+    const percentage = d.percentage;
+    if (Number.isFinite(percentage)) {
+        fill.style.width = percentage + '%';
+        pct.textContent = percentage.toFixed(0) + '%';
         pct.classList.remove('muted');
-        fill.className = 'battery-fill' + (d.percentage < 20 ? ' critical' : d.percentage < 40 ? ' warning' : '');
+        fill.className = 'battery-fill' + (d.low ? ' critical' : percentage < 40 ? ' warning' : '');
 
-        if (d.percentage < 18 && d.percentage > 0) {
-            addAlarm('warning', 'Battery Low: ' + d.percentage.toFixed(0) + '%');
+        if (d.low) {
+            addAlarm('warning', 'Battery Low: ' + pct.textContent);
         }
     } else {
         fill.style.width = '0%';

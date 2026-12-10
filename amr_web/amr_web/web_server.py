@@ -22,6 +22,7 @@ from typing import Optional
 from amr_web.websocket_manager import WebSocketManager
 from amr_web.state_bridge import StateBridge
 from amr_web.navigation_validation import valid_resource_id, map_image_path
+from amr_web.analytics.live import LiveSubscriptions
 # History (HISTORY_RESULTS_PLAN.md §6): log every WS command and connection
 # edge. Imports are guarded by try/except at the use site so a missing
 # history package (e.g. older install) cannot break the server.
@@ -52,8 +53,10 @@ def _reject_json_constant(value):
     raise ValueError(f'Non-finite JSON number: {value}')
 
 
-def create_app(state_bridge: StateBridge, ws_manager: WebSocketManager, node_logger=None, bridge_node=None) -> FastAPI:
+def create_app(state_bridge: StateBridge, ws_manager: WebSocketManager, node_logger=None, bridge_node=None,
+               analytics=None) -> FastAPI:
     """Create FastAPI app with lifespan for loop attachment."""
+    analytics_live = LiveSubscriptions(analytics, ws_manager)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -62,10 +65,15 @@ def create_app(state_bridge: StateBridge, ws_manager: WebSocketManager, node_log
             loop = asyncio.get_running_loop()
             bridge_node.attach_server_loop(loop)
         try:
+            if analytics is not None:
+                analytics.launch()
             yield
         finally:
             if bridge_node and hasattr(bridge_node, 'detach_server_loop'):
                 bridge_node.detach_server_loop()
+            await analytics_live.shutdown()
+            if analytics is not None:
+                await asyncio.to_thread(analytics.shutdown)
 
     app = FastAPI(title="AMR Web Bridge", lifespan=lifespan)
 
@@ -709,6 +717,8 @@ def create_app(state_bridge: StateBridge, ws_manager: WebSocketManager, node_log
                         await ws_manager.send(websocket, json.dumps({'type': 'command_response',
                             'status': 'failed', 'message': 'Invalid command JSON'}))
                         continue
+                    if isinstance(cmd, dict) and 'command' not in cmd and analytics_live.handle(websocket, cmd):
+                        continue
                     if not isinstance(cmd, dict) or not isinstance(cmd.get('command'), str):
                         await ws_manager.send(websocket, json.dumps({'type': 'command_response',
                             'status': 'failed', 'message': 'Command must be a string'}))
@@ -737,6 +747,7 @@ def create_app(state_bridge: StateBridge, ws_manager: WebSocketManager, node_log
             except WebSocketDisconnect:
                 pass
             finally:
+                analytics_live.unsubscribe(websocket)
                 closed = True
                 # Do not cancel to_thread work: it may already be affecting ROS.
                 # Queued work skips execution once disconnected.
@@ -771,6 +782,14 @@ def create_app(state_bridge: StateBridge, ws_manager: WebSocketManager, node_log
         except Exception as e:
             if node_logger:
                 node_logger.warn(f'History API disabled: {e}')
+
+    if analytics is not None:
+        try:
+            from amr_web.analytics.api import make_router
+            app.include_router(make_router(analytics))
+        except Exception as e:
+            if node_logger:
+                node_logger.warning(f'Analytics API disabled: {e}')
 
     if os.path.exists(web_dir):
         app.mount("/", StaticFiles(directory=web_dir, html=True), name="static")

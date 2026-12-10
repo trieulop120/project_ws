@@ -1,0 +1,5 @@
+{"topic":"/pallet_mission/status","received_at":1794800422.524158,"data":{"state":"LIFTING","phase":null,"err":null}}
+{"topic":"/pallet_mission/status","received_at":1794800441.3253171,"data":{"state":"INSERTING","phase":"CONVERGE","err":{"lat_cm":1.3,"yaw_deg":-1.1,"to_face_cm":61.0,"yaw_map_deg":null}}}
+{"topic":"/pallet_mission/status","received_at":1794800442.573965,"data":{"state":"INSERTING","phase":"GATE","err":{"lat_cm":1.3,"yaw_deg":1.2,"to_face_cm":52.0,"yaw_map_deg":null}}}
+{"topic":"/pallet_mission/status","received_at":1794800442.975638,"data":{"state":"INSERTING","phase":"LOCK","err":{"lat_cm":1.3,"yaw_deg":1.3,"to_face_cm":51.0,"yaw_map_deg":null}}}
+{"topic":"/pallet_mission/status","received_at":1794800455.8760245,"data":{"state":"BACKING","phase":null,"err":null}}

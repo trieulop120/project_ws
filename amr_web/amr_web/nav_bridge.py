@@ -319,6 +319,14 @@ class NavBridge:
         with self._lock:
             return self._navigation_session_id
 
+    def analytics_session(self):
+        """Read session identity without querying lifecycle, actions or TF."""
+        with self._lock:
+            active = self._nav_active and not self._stopping
+            return (self._bridge_session_id,
+                    self._navigation_session_id if active else None,
+                    self._session.get('map_id') if active else None)
+
     def is_nav_active(self) -> bool:
         """Kiểm tra navigation state."""
         return self._nav_active

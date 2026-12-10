@@ -94,7 +94,7 @@ class ESP32Bridge(Node):
         self.curr_er = 0
         self.curr_em3 = 0
         self.curr_gz = 0.0
-        self.curr_battery_percent = 0.0
+        self.curr_battery_percent = math.nan
         self._sonar_id = None
         self._legacy_range = None
         self._legacy_packet_ms = None

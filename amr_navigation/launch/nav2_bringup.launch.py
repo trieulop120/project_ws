@@ -297,39 +297,19 @@ def generate_launch_description():
     )
 
     # ============================================
-    # Route Server Lifecycle - configure once, activate only after success
-    # Lifecycle: unconfigured[1] -> configure -> inactive[2] -> activate -> active[3]
+    # Route Server Lifecycle
     # ============================================
-    
-    # Delay 3s: Give route_server time to start and enter inactive state
-    route_server_lifecycle_script = (
-        'state=""; '
-        'for attempt in 1 2 3 4 5 6 7 8 9 10; do '
-        'state=$(timeout 3s ros2 lifecycle get /route_server 2>&1) && break; '
-        'echo "[route_server] waiting for lifecycle service ($attempt/10)"; '
-        'sleep 0.5; done; '
-        'case "$state" in *"unconfigured [1]"*) '
-        'timeout 5s ros2 lifecycle set /route_server configure; '
-        'state=$(timeout 3s ros2 lifecycle get /route_server 2>&1) ;; '
-        '*"inactive [2]"*) ;; '
-        '*"active [3]"*) echo "[route_server] already active"; exit 0 ;; '
-        '*) echo "[route_server] lifecycle unavailable: $state" >&2; exit 1 ;; esac; '
-        'echo "[route_server] after configure: $state"; '
-        'case "$state" in *"inactive [2]"*) ;; *) '
-        'echo "[route_server] configure did not reach inactive; skip activate" >&2; '
-        'exit 1 ;; esac; '
-        'timeout 5s ros2 lifecycle set /route_server activate; '
-        'state=$(timeout 3s ros2 lifecycle get /route_server 2>&1); '
-        'echo "[route_server] after activate: $state"; '
-        'case "$state" in *"active [3]"*) ;; *) '
-        'echo "[route_server] activation failed" >&2; exit 1 ;; esac'
-    )
-    route_server_configure = TimerAction(
-        period=3.0,
-        actions=[ExecuteProcess(
-            cmd=['bash', '-c', route_server_lifecycle_script],
-            output='screen',
-        )],
+    # Manage routes separately so a graph load failure still allows free navigation.
+    route_mgr = Node(
+        package='nav2_lifecycle_manager',
+        executable='lifecycle_manager',
+        name='lifecycle_manager_route',
+        output='screen',
+        parameters=[{
+            'use_sim_time': True,
+            'autostart': True,
+            'node_names': ['route_server'],
+        }],
     )
 
     # ============================================
@@ -387,11 +367,9 @@ def generate_launch_description():
         # Nav2 (includes map_server, amcl, controller, planner, etc.)
         nav2_bringup_delayed,
 
-        # Route Server - starts immediately after Nav2 delay (8s total)
+        # Route Server
         route_server,
-
-        # Route Server lifecycle - configure then activate with proper delays
-        route_server_configure,
+        route_mgr,
 
         # cmd_vel_splitter
         cmd_vel_splitter,

@@ -1,0 +1,27 @@
+/* uPlot 1.6.32 CSS with selectors scoped to Analytics. See LICENSE. */
+#page-analytics .uplot, #page-analytics .uplot *, #page-analytics .uplot *::before, #page-analytics .uplot *::after {box-sizing: border-box;}
+#page-analytics .uplot {font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";line-height: 1.5;width: min-content;}
+#page-analytics .u-title {text-align: center;font-size: 18px;font-weight: bold;}
+#page-analytics .u-wrap {position: relative;user-select: none;}
+#page-analytics .u-over, #page-analytics .u-under {position: absolute;}
+#page-analytics .u-under {overflow: hidden;}
+#page-analytics .uplot canvas {display: block;position: relative;width: 100%;height: 100%;}
+#page-analytics .u-axis {position: absolute;}
+#page-analytics .u-legend {font-size: 14px;margin: auto;text-align: center;}
+#page-analytics .u-inline {display: block;}
+#page-analytics .u-inline * {display: inline-block;}
+#page-analytics .u-inline tr {margin-right: 16px;}
+#page-analytics .u-legend th {font-weight: 600;}
+#page-analytics .u-legend th > * {vertical-align: middle;display: inline-block;}
+#page-analytics .u-legend .u-marker {width: 1em;height: 1em;margin-right: 4px;background-clip: padding-box !important;}
+#page-analytics .u-inline.u-live th::after {content: ":";vertical-align: middle;}
+#page-analytics .u-inline:not(.u-live) .u-value {display: none;}
+#page-analytics .u-series > * {padding: 4px;}
+#page-analytics .u-series th {cursor: pointer;}
+#page-analytics .u-legend .u-off > * {opacity: 0.3;}
+#page-analytics .u-select {background: rgba(0,0,0,0.07);position: absolute;pointer-events: none;}
+#page-analytics .u-cursor-x, #page-analytics .u-cursor-y {position: absolute;left: 0;top: 0;pointer-events: none;will-change: transform;}
+#page-analytics .u-hz .u-cursor-x, #page-analytics .u-vt .u-cursor-y {height: 100%;border-right: 1px dashed #607D8B;}
+#page-analytics .u-hz .u-cursor-y, #page-analytics .u-vt .u-cursor-x {width: 100%;border-bottom: 1px dashed #607D8B;}
+#page-analytics .u-cursor-pt {position: absolute;top: 0;left: 0;border-radius: 50%;border: 0 solid;pointer-events: none;will-change: transform;/*this has to be !important since we set inline "background" shorthand */background-clip: padding-box !important;}
+#page-analytics .u-axis.u-off, #page-analytics .u-select.u-off, #page-analytics .u-cursor-x.u-off, #page-analytics .u-cursor-y.u-off, #page-analytics .u-cursor-pt.u-off {display: none;}

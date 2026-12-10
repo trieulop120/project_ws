@@ -818,16 +818,19 @@ class PalletRetrievalNode(Node):
                 time.sleep(0.05)
                 continue
             matches = []
-            for pose in msg.poses:
+            rejected = []
+            for pose_index, pose in enumerate(msg.poses):
                 detected = (pose.position.x, pose.position.y, pose.position.z,
                             yaw_from_quaternion(pose.orientation))
                 ok, why = self._model.retrieval_pose_match(slot, detected, shelf_pose)
                 if ok:
                     matches.append(detected)
                 else:
-                    last_rejection = why
-                    self.get_logger().info(f'[RETRIEVAL_POSE_REJECTED] {why}',
-                                           throttle_duration_sec=1.0)
+                    rejected.append(f'pose[{pose_index}] z={detected[2]:.3f} m: {why}')
+            if rejected:
+                last_rejection = ' | '.join(rejected)
+                self.get_logger().info(f'[RETRIEVAL_POSE_REJECTED] stamp_ns={stamp_ns} {last_rejection}',
+                                       throttle_duration_sec=1.0)
             if len(matches) > 1:
                 saw_ambiguous_candidate = True
             if len(matches) == 1:

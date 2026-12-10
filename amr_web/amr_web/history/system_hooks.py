@@ -5,7 +5,7 @@ Edge-triggered system event detection.
 
 Plan §6: device connected/disconnected transitions from `system_status`
 (esp32, lidar, camera, lift), Nav2 running state change, robot online/offline,
-battery below 18% (once per episode, re-arm above 25%), and `nav_result`
+battery at the 30% floor (once per episode, re-arm at 35%), and `nav_result`
 outcomes.
 
 The hooks poll the latest state snapshot from StateBridge once per tick. The
@@ -37,14 +37,12 @@ _nav2_last: Optional[bool] = None
 # Last observed slam active state.
 _slam_last: Optional[bool] = None
 
-# Battery episode state: 'normal' (above 25%), 'low' (below 18%, event fired).
+# Battery episode state has hysteresis between low and recovery.
 _battery_state: str = "normal"
 _battery_last_pct: Optional[float] = None
 
 
-# Thresholds — keep in sync with plan §6 wording.
-_BATTERY_LOW_THRESHOLD = 18.0
-_BATTERY_RECOVER_THRESHOLD = 25.0
+_BATTERY_RECOVER_THRESHOLD = 35.0
 
 
 def tick(
@@ -151,11 +149,11 @@ def _check_battery(battery: dict) -> None:
     with _lock:
         prev_state = _battery_state
         _battery_last_pct = pct
-    if pct < _BATTERY_LOW_THRESHOLD and prev_state != "low":
+    if battery.get("low") is True and prev_state != "low":
         with _lock:
             _battery_state = "low"
         events.record_battery_low(pct)
-    elif pct > _BATTERY_RECOVER_THRESHOLD and prev_state == "low":
+    elif pct >= _BATTERY_RECOVER_THRESHOLD and prev_state == "low":
         with _lock:
             _battery_state = "normal"
         events.record_battery_recovered(pct)

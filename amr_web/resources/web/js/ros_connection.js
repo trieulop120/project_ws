@@ -37,6 +37,7 @@ function setWsConnected(c, phase = c ? 'CONNECTED' : 'DISCONNECTED') {
     if (typeof isWsConnected !== 'undefined') {
         isWsConnected = c;
     }
+    window.dispatchEvent(new CustomEvent('amr:analytics-connection', {detail: c}));
     const badge = document.getElementById('devWebsocket');
     const dot = document.querySelector('#devWebsocket')?.parentElement?.querySelector('.status-dot');
     if (badge) {
@@ -131,6 +132,10 @@ function connect() {
 
             try {
                 switch (d.type) {
+                    case 'analytics.batch':
+                    case 'analytics.error':
+                        window.dispatchEvent(new CustomEvent('amr:analytics-message', {detail: d}));
+                        break;
                     case 'pose':
                         // Digital Twin uses the same socket as the 2D map.
                         window.navigation3D?.onPose?.(d);
@@ -373,6 +378,19 @@ function sendCommand(cmd) {
         return false;
     }
 }
+
+window.analyticsTransport = Object.freeze({
+    isOpen: () => ws?.readyState === WebSocket.OPEN,
+    send(message) {
+        if (!this.isOpen()) return false;
+        try {
+            ws.send(JSON.stringify(message));
+            return true;
+        } catch (_) {
+            return false;
+        }
+    },
+});
 window.sendCommand = sendCommand;
 
 // Stop can include coordinator, Nav2 terminal, pallet and process shutdown

@@ -140,7 +140,7 @@ DEFAULTS = {
     # Bo tham so SAMPLING rong (demo 1-1.5 Hz) ap len pallet_mission (HOT,
     # khong sua node cu - chi la parameter service, pallet_mission self._reload_params)
     'pm_final_window_s': 4.0,
-    'pm_min_samples': 3,
+    'pm_min_samples': 5,
     'pm_max_pos_std_m': 0.05,
     'pm_max_yaw_std_deg': 5.0,
     'pm_max_sample_age_s': 3.0,
@@ -212,6 +212,7 @@ class MissionSupervisor(Node):
         self._pm_sampling_applied = False
         self._detector_filter_applied = False
         self._pm_samples = 0
+        self._pm_sampling_ready = False
         self._pm_live = None
         self._pm_cargo_type = None
         self._pm_cargo_why = ''
@@ -1414,6 +1415,7 @@ class MissionSupervisor(Node):
         self._pm_phase = d.get('phase')
         self._pm_lift = d.get('lift_cm')
         self._pm_samples = int(d.get('samples') or 0)
+        self._pm_sampling_ready = d.get('sampling_ready') is True
         self._pm_live = d.get('live')
         self._pm_cargo_type = d.get('cargo_type')
         self._pm_cargo_why = d.get('cargo_why') or ''
@@ -1505,8 +1507,17 @@ class MissionSupervisor(Node):
 
     def _on_detector_status(self, msg: String):
         try:
-            self._detector_status = json.loads(msg.data)
-            self._detector_status_t = time.monotonic()
+            status = json.loads(msg.data)
+            now = time.monotonic()
+            # Only uninterrupted frames without a potential target establish an empty scan.
+            empty = all(status_counter(status, key) == 0 for key in (
+                'compatible_pallets', 'unknown_loaded', 'unlocalized_loaded'))
+            if not empty or now - self._detector_status_t > 2.0:
+                self._scan_t0 = None
+            if empty and self._detect_on_called and self._scan_t0 is None:
+                self._scan_t0 = now
+            self._detector_status = status
+            self._detector_status_t = now
         except Exception:
             return
 
@@ -2327,15 +2338,14 @@ class MissionSupervisor(Node):
                 self._detect_on_called = False
                 self._retry_wait_until = now + float(self.p['retry_backoff_s'])
                 return
-            enough = self._pm_samples >= int(self.p['pm_min_samples'])
+            enough = (self._pm_state == 'DETECTING' and self._pm_sampling_ready
+                      and self._pm_samples >= int(self.p['pm_min_samples']))
             stable = self._sample_window_stable()
             # Dong ho "khong thay pallet" chi chay tu luc DETECTOR THAT SU bao status (da nap model
             # xong va con song), nen 10 s la 10 s nhin that chu khong gom thoi gian nap model.
             det_live = (self._detector_status_t > self._detect_on_t
                         and now - self._detector_status_t <= 2.0)
-            if det_live and self._scan_t0 is None:
-                self._scan_t0 = now
-            no_pallet = (self._pm_samples == 0 and self._scan_t0 is not None
+            no_pallet = (det_live and self._pm_samples == 0 and self._scan_t0 is not None
                          and now - self._scan_t0 >= float(self.p['no_pallet_conclude_s']))
             if (enough and stable) or no_pallet or now - self._t_state >= float(self.p['pick_sample_wait_s']):
                 # dat -> detect OFF (chot median; success <=> state READY)
@@ -2385,6 +2395,10 @@ class MissionSupervisor(Node):
                                 'Detector thay pallet nhung chua the khoa class-compatible target '
                                 f'(unknown={unknown}, unlocalized={unlocalized}, compatible={compatible})',
                                 scan_operation=scan_operation)
+                            return
+                        if not no_pallet:
+                            self._pick_retry('Chua quan sat du lau de ket luan het pallet',
+                                             scan_operation=scan_operation)
                             return
                         self._empty_scans += 1
                     if self._empty_scans >= int(self.p['no_pallet_retries']):

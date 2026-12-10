@@ -16,6 +16,7 @@ class WebSocketManager:
     def __init__(self):
         self._connections: Dict[WebSocket, asyncio.Lock] = {}
         self._point_cloud_clients = set()
+        self._ephemeral = {}
         self._lock = threading.Lock()
 
     def add(self, websocket: WebSocket) -> None:
@@ -56,6 +57,11 @@ class WebSocketManager:
             lock = self._connections.get(ws)
         if lock is None:
             return False
+        optional = self._ephemeral.get(ws)
+        if optional is not None:
+            send_task, drained = optional
+            send_task.cancel()
+            await asyncio.shield(drained)
         if drop_if_busy and lock.locked():
             # Client slow: drop telemetry, don't queue
             return True
@@ -73,6 +79,32 @@ class WebSocketManager:
             conns: List[WebSocket] = list(self._connections)
         if conns:
             await asyncio.gather(*(self.send(ws, message, drop_if_busy=True) for ws in conns))
+
+    async def send_ephemeral(self, ws: WebSocket, message: str) -> bool:
+        """Try one optional telemetry send without queuing behind operational traffic."""
+        with self._lock:
+            lock = self._connections.get(ws)
+        if lock is None or lock.locked():
+            return False
+        drained = asyncio.get_running_loop().create_future()
+        operation = None
+        try:
+            async with lock:
+                send_task = asyncio.create_task(ws.send_text(message))
+                operation = self._ephemeral[ws] = (send_task, drained)
+                try:
+                    completed, _ = await asyncio.wait((send_task,), timeout=0.04)
+                    return bool(completed) and not send_task.cancelled() and send_task.exception() is None
+                finally:
+                    if not send_task.done():
+                        send_task.cancel()
+                        await asyncio.gather(send_task, return_exceptions=True)
+        except Exception:
+            return False
+        finally:
+            if self._ephemeral.get(ws) is operation:
+                self._ephemeral.pop(ws, None)
+            drained.set_result(None)
 
     @property
     def connection_count(self) -> int:

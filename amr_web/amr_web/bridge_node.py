@@ -42,7 +42,7 @@ from std_srvs.srv import Trigger
 import uvicorn
 
 # Phase B05: tf2_ros for pose re-frame (odom -> map)
-from tf2_ros import Buffer, TransformListener, TransformException
+from tf2_ros import Buffer, TransformException
 
 from amr_web.websocket_manager import WebSocketManager
 from amr_web.state_bridge import StateBridge
@@ -57,6 +57,9 @@ from amr_web.navigation_validation import valid_resource_id
 from geometry_msgs.msg import PoseStamped
 from amr_web.warehouse_view import WarehouseView
 from amr_web.point_cloud import read_xyz, transform_xyz
+from amr_web.analytics.contract import NavigationContext
+from amr_web.analytics.ros_input import AnalyticsTransformListener, RosAnalyticsInput
+from amr_web.analytics.recording import Recorder, RecordingConfig
 # History (HISTORY_RESULTS_PLAN.md §6): edge-triggered system events.
 # Import is guarded so a broken history package cannot kill the bridge.
 try:
@@ -65,6 +68,9 @@ try:
     _HISTORY_OK = True
 except Exception:
     _HISTORY_OK = False
+
+
+BATTERY_MIN_PERCENT = 30
 
 
 def sensor_qos():
@@ -267,7 +273,12 @@ class WebBridge(Node):
         # spin_thread=True: /tf (tan so cao khi Nav2 chay) duoc xu ly o thread rieng,
         # khong tranh voi callback cua node nay.
         self._tf_buffer = Buffer()
-        self._tf_listener = TransformListener(self._tf_buffer, self, spin_thread=True)
+        self._analytics = RosAnalyticsInput(
+            self, self._analytics_navigation_context, self._map_frame, self._base_frame,
+            self.resolve_topic_name(self._mission_status_topic))
+        self._analytics_recorder = Recorder(self._analytics.collector, RecordingConfig.from_env())
+        self._tf_listener = AnalyticsTransformListener(
+            self._tf_buffer, self, self._analytics, spin_thread=True)
         self._last_map_pose_t = 0.0   # timestamp of last successful map-frame pose
         self._map_pose_logged = False  # log once when first map pose acquired
         # Bản pose odom THÔ (chưa đổi khung). Chỉ _on_pose được ghi vào đây,
@@ -301,7 +312,8 @@ class WebBridge(Node):
             state_bridge=self._state_bridge,
             ws_manager=self._ws_manager,
             node_logger=self.get_logger() if self._verbose else None,
-            bridge_node=self
+            bridge_node=self,
+            analytics=self._analytics_recorder,
         )
 
         # ROS Subscriptions
@@ -424,6 +436,10 @@ class WebBridge(Node):
 
         # Initialize Navigation Bridge
         self._init_nav_bridge()
+        try:
+            self._analytics.subscribe()
+        except Exception as error:
+            self.get_logger().warning(f'Analytics subscriptions unavailable: {error}')
 
         # Initialize History (HISTORY_RESULTS_PLAN.md §6). Soft-fail.
         self._init_history()
@@ -451,6 +467,11 @@ class WebBridge(Node):
         except Exception as e:
             self.get_logger().error(f'Failed to init NavBridge: {e}')
             self._nav_bridge = None
+
+    def _analytics_navigation_context(self):
+        nav = self._nav_bridge
+        bridge_session, nav_session, map_id = nav.analytics_session() if nav else (None, None, None)
+        return NavigationContext(bridge_session, nav_session, map_id, self._slam_active)
 
     def _on_nav_session_end(self) -> None:
         """Reset assistant session; only ROS may replace pallet/cargo ownership.
@@ -805,6 +826,9 @@ class WebBridge(Node):
             return
         if not isinstance(d, dict):
             return
+        analytics = getattr(self, '_analytics', None)
+        if analytics is not None:
+            analytics.observe(analytics.pallet, d)
         if hasattr(self, '_warehouse_view'):
             self._warehouse_view.mission(self._warehouse_map_id(), d, self._warehouse_retrieval())
         self._mission_status = {
@@ -856,6 +880,9 @@ class WebBridge(Node):
                 self._record_supervisor_mission(previous, data, session_id)
             self._mission_supervisor_status = {
                 **data, 'navigation_session_id': session_id, 'ts': time.time()}
+            analytics = getattr(self, '_analytics', None)
+            if analytics is not None:
+                analytics.observe(analytics.mission, self._supervisor_status_topic, data)
             target = getattr(self, '_auto_stop_target', None)
             if target is not None and self._auto_stop_complete(target):
                 self._auto_stop_target = None
@@ -975,6 +1002,9 @@ class WebBridge(Node):
                 'superseded': terminal and (new_state == 'DONE' or bool(data.get('discarded')) or
                     (same_run and previous.get('superseded', False)) or auto_active),
             }
+            analytics = getattr(self, '_analytics', None)
+            if analytics is not None:
+                analytics.observe(analytics.mission, '/pallet_retrieval/status', data)
             if (incoming_run and new_state in self._RETRIEVAL_ACTIVE):
                 self._retrieval_accepted_run_id = incoming_run
             if new_state in self._RETRIEVAL_ACTIVE:
@@ -1790,6 +1820,9 @@ class WebBridge(Node):
                 self._lookup_map_tf(self._base_frame) is not None)
 
     def _on_pose(self, msg: Odometry) -> None:
+        analytics = getattr(self, '_analytics', None)
+        if analytics is not None:
+            analytics.observe(analytics.odometry, msg)
         try:
             pose_data = odom_to_json(msg)
             # Luon luu ban odom tho de timer B05 dung lam "khuon" (giu nguyen
@@ -1809,13 +1842,14 @@ class WebBridge(Node):
     def _on_battery(self, msg: BatteryState) -> None:
         try:
             percentage = None
-            if not math.isnan(msg.percentage):
-                percentage = round(msg.percentage)
+            if math.isfinite(msg.percentage):
+                percentage = min(100, max(BATTERY_MIN_PERCENT, round(msg.percentage)))
 
             battery_data = {
                 "type": "battery",
                 "timestamp": time.time(),
                 "percentage": percentage,
+                "low": percentage == BATTERY_MIN_PERCENT,
                 "voltage": round(msg.voltage, 1) if not math.isnan(msg.voltage) else None,
                 "current": round(msg.current, 1) if not math.isnan(msg.current) else None,
                 "charging": msg.power_supply_status == BatteryState.POWER_SUPPLY_STATUS_CHARGING,
@@ -2888,6 +2922,7 @@ def main(args=None):
                 _history_db.shutdown()
             except Exception:
                 pass
+        bridge._analytics_recorder.shutdown()
         rclpy.shutdown()
 
 

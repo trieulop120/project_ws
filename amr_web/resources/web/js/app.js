@@ -53,6 +53,7 @@ function initSidebarToggle() {
 // ========================================
 const navItems = document.querySelectorAll('.nav-item');
 const pages = document.querySelectorAll('.page');
+let analyticsPage;
 
 function navigateToPage(p) {
     navItems.forEach(i => i.classList.toggle('active', i.dataset.page === p));
@@ -130,6 +131,18 @@ function navigateToPage(p) {
 
     // Trigger History page (data-page="system")
     if (p === 'system' && typeof window.onNavigateToHistory === 'function') window.onNavigateToHistory();
+
+    if (p === 'analytics') {
+        import('/js/analytics/page.js?v=1.0.1').then(module => {
+            analyticsPage = module;
+            if (document.getElementById('page-analytics').classList.contains('active')) module.show();
+        }).catch(error => {
+            document.querySelector('#page-analytics [data-role="recordStatus"]').textContent = 'Analytics could not load.';
+            console.error('Analytics module:', error);
+        });
+    } else {
+        analyticsPage?.hide();
+    }
 }
 
 function showSlamActiveUI() {

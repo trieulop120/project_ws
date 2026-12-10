@@ -75,3 +75,9 @@ ros2 run tf2_ros tf2_echo slot_B1 aruco_B1
 - Có `cv2.aruco` (OpenCV contrib) là điều kiện tiên quyết; dùng cùng loại dictionary in trên marker.
 - `/initialpose` là tái khởi tạo bộ lọc AMCL, **không phải sensor fusion liên tục**. Nếu cần fusion liên tục cần thiết kế bộ lọc sensor fusion khác.
 - Một mã ArUco phẳng có thể gây nghiệm PnP mơ hồ. Node lọc reprojection + giới hạn tư thế xe + nhiều khung hình nhưng không loại bỏ mọi sai số hệ thống.
+
+## Provenance Analytics
+
+`/aruco_b1/status` và `/aruco_b1/comparison` bổ sung block JSON `analytics` phiên bản 1. Giữ các trường cũ, mission gate và cadence hiện có. Block ghi stamp ảnh, sequence, segment và frame đối chiếu. Khi marker mất hoặc TF ảnh không có, observation chuyển sang invalid và tách segment. Phương pháp `map_base_tf_at_image_stamp` mô tả lookup TF của localizer tại stamp ảnh. Thẩm quyền của cạnh `map → odom` được xét riêng tại collector.
+
+Correction theo `(producer_session_id, attempt_id)` của request đang chờ. `request_stamp` ghi thời điểm gửi, `initialpose_stamp` là stamp pose trong request, `ack_stamp` là stamp bản tin AMCL dùng để xác nhận, và `outcome_stamp` là thời điểm node ghi nhận ACK, timeout hoặc hủy. `correction_decision` mô tả quyết định bỏ qua hoặc từ chối trước khi gửi request.

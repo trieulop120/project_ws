@@ -140,6 +140,4 @@ retrieval:
   pallet_center_offset_m: 0.10
   height_tolerance_m: 0.14
   lateral_tolerance_m: 0.24
-  normal_min_m: 0.0
-  normal_max_m: 0.90
   yaw_tolerance_deg: 25.0
