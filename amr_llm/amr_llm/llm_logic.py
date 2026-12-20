@@ -7,9 +7,9 @@ import os
 import re
 
 try:
-    from .robot_queries import TOPICS
+    from .robot_queries import TOPICS, mentioned_slots, normalize
 except ImportError:
-    from robot_queries import TOPICS
+    from robot_queries import TOPICS, mentioned_slots, normalize
 
 MISSIONS = ["home_to_p1", "home_to_d2", "p1_to_d1", "d2_to_d1",
             "d1_to_p1", "d1_to_d2", "p1_to_d2", "return_home"]
@@ -199,7 +199,7 @@ HÀNH ĐỘNG ĐƯỢC PHÉP (tuyệt đối không dùng hành động khác):
 - Trả lời ngắn gọn, đúng các ý người dùng hỏi. Hỏi mức pin dùng battery, chỉ báo phần trăm pin; không kèm tình trạng camera/kệ/route. Hỏi thiết bị dùng health; chỉ báo tổng quan khi người dùng yêu cầu tổng quan.
 - Hỏi Nav2/goal dùng navigation; hỏi xe đứng yên/di chuyển dùng motion. Goal đang hoạt động không chứng minh xe đang di chuyển hoặc toàn bộ Nav2 lifecycle đã sẵn sàng. Chỉ kết luận chuyển động khi odometry còn mới.
 - Hỏi còn bao lâu xong mission dùng eta; hỏi pin chạy thêm bao lâu dùng battery_runtime. Hệ thống chưa có ước lượng thời gian đáng tin cậy; không tự suy từ phần trăm tiến độ hoặc pin. Câu hỏi thiếu đối tượng dùng clarification.
-- Hỏi thông tin không cần xác nhận và không ngắt mission đang chạy. Không ghép get_robot_status với thao tác cơ khí; yêu cầu vừa hỏi vừa điều khiển thì clarify để tách yêu cầu, không âm thầm bỏ một phần.
+- Phần mềm có thể tách câu hỏi đứng trước lệnh để trả lời riêng. Nếu yêu cầu còn chứa cả câu hỏi lẫn điều khiển và không rõ cách tách, dùng clarify. Chỉ dùng get_robot_status cho lượt đọc thông tin.
 - Resume retrieval hoặc chuỗi MANUAL chỉ dùng checkpoint hợp lệ do hệ thống báo; không tự lập lại thao tác đã xong. Không hứa chạy song song hai mission vật lý.
 
 RÀO CHẮN PHÂN BIỆT BẮT BUỘC (ĐỌC KỸ TRƯỚC KHỊ CHỌN TOOL):
@@ -214,6 +214,8 @@ RÀO CHẮN PHÂN BIỆT BẮT BUỘC (ĐỌC KỸ TRƯỚC KHỊ CHỌN TOOL):
 BẢNG CHỌN LỆNH - phân loại toàn bộ yêu cầu; nếu có nhiều thao tác thì giữ tất cả theo thứ tự:
 1. Yêu cầu lấy pallet ra khỏi ô kệ, xuất kho, lấy hàng ở A1/A2/B1/B2 hoặc đưa về D_2 -> retrieve_pallet với slot tương ứng. Đây là retrieval ở AUTO, không phải lấy pallet sàn rồi đặt lên kệ.
 2. Yêu cầu lấy N sản phẩm/hộp/pallet cùng loại rồi đặt lên kệ -> start_single_cycle, quantity=N (1–10; mặc định 1). cargo_class="medium" cho thấp/low/medium/vừa, "tall" cho high/cao/tall, nếu không nêu loại dùng "any". A1/A2 dành cho medium; B1/B2 dành cho tall. Ô cố định chỉ chứa một pallet nên quantity=1. Nếu yêu cầu nhiều loại/ô khác nhau, tạo một start_single_cycle cho MỖI lượt theo đúng thứ tự, ví dụ medium/A2 rồi tall/B2 là HAI bước quantity=1. Supervisor nhận các bước thành một queue trong cùng run; sau mỗi DROP đã xác nhận, cargo=false và Nav2 idle mới đi D_1→P_1 cho lượt kế. Chỉ lượt cuối mới RETURN_HOME; lỗi/Stop thì dừng queue.
+   - Với “đặt vào B1, nếu B1 đầy thì dùng B2”, chỉ sinh MỘT bước cho ô chính B1. Mã ứng dụng kiểm tra điều kiện và chọn ô dự phòng. Không tự đổi ô, thêm lượt hoặc chuyển sang auto vì trạng thái kệ trong prompt.
+   - Với “chọn ô phù hợp”, đặt drop_slot="auto". Mã ứng dụng sẽ tìm ô trống tương thích và đưa ô cụ thể lên kế hoạch xác nhận.
    - Ví dụ “lấy 3 medium đặt lên kệ” -> một bước quantity=3. “medium lên A2 rồi tall lên B2” -> hai bước quantity=1: medium/A2, sau đó tall/B2.
 2. Câu chỉ nói "one cycle / một chu trình / một lần / single" mà không yêu cầu nhiều sản phẩm -> start_single_cycle với quantity=1, cargo_class="any".
 3. Câu có từ "mission" hoặc "chu trình" (start mission, start auto mission, bật mission, chạy mission, bắt đầu mission, chạy chu trình auto) -> start_auto_cycle.
@@ -341,6 +343,129 @@ def mission_from_to(name):
         return None, "home"
     a, b = name.split("_to_")
     return a, b
+
+
+class PlacementBlocked(ValueError):
+    """A placement cannot be confirmed using the current shelf state."""
+
+
+def direct_placement_slot(text):
+    request = normalize(text)
+    if re.search(r'\b(?:neu|if|unless|otherwise|khong thi|thi|hoac|or)\b', request):
+        return None
+    slots = mentioned_slots(request)
+    if len(slots) == 1 and re.search(r'\b(?:dat|place|put)\b.*\b[ab][12]\b', request):
+        return slots[0]
+    return None
+
+
+def placement_plan(steps, text, slots, en):
+    """Resolve user-authorized destinations before showing the plan."""
+    request = normalize(text)
+    stated = mentioned_slots(request)
+    cycles = [step for step in steps if step['action'] == 'start_single_cycle']
+    conditional = re.search(r'\b(?:neu|if|unless|otherwise|khong thi)\b', request)
+    delegated = re.search(r'\b(?:chon o (?:ke )?phu hop|(?:dat (?:vao|len) )o (?:ke )?phu hop|'
+                          r'o (?:ke )?nao cung duoc|choose (?:a |any )?(?:suitable|compatible) slot|'
+                          r'any compatible slot)\b', request)
+    if not cycles and not conditional and not delegated and not (
+            stated and re.search(r'\b(?:dat|place|put)\b', request)):
+        return steps
+
+    # Only admit alternatives explicitly named in a supported shelf condition.
+    fallback = re.search(
+        r'\b(?:neu\s+(?:o\s+)?([ab][12])?\s*(?:day|co hang|bi chiem)\s+thi|'
+        r'if\s+([ab][12])?\s*(?:is\s+)?(?:full|occupied),?)\s+'
+        r'(?:(?:dung|dat vao|use|place in|o|slot)\s+)*([ab][12])[\s.!?]*$', request)
+    empty_first = re.search(
+        r'\b(?:neu\s+)?(?:o\s+)?([ab][12])\s+trong\s+thi\s+'
+        r'(?:dat(?:\s+(?:pallet|hang))?\s+(?:(?:vao|len|o)\s+)*(?:\1|do)|'
+        r'lay\s+(?:(?:mot|1)\s+)?(?:pallet|hang)\s+(?:va\s+)?dat\s+(?:(?:vao|len|o)\s+)*\1)'
+        r'[,;\s]+'
+        r'\bkhong thi\s+(?:(?:dung|dat vao|o)\s+)*([ab][12])[\s.!?]*$', request)
+    primary_ok = (
+        fallback and len(stated) == 2 and (fallback[1] or fallback[2] or stated[0]).upper() == stated[0]
+        and fallback[3].upper() == stated[1] and mentioned_slots(request[:fallback.start()]) == stated[:1]
+    ) or (empty_first and len(stated) == 2 and
+          (empty_first[1].upper(), empty_first[2].upper()) == stated)
+    if conditional or fallback or empty_first:
+        condition_count = len(re.findall(r'\b(?:neu|if|unless|otherwise)\b', request))
+        if not (primary_ok and len(steps) == len(cycles) == 1 and condition_count <= 1):
+            raise PlacementBlocked('Please specify the primary slot and when to use the fallback.' if en else
+                                   'Bạn nói rõ ô chính và khi nào được dùng ô dự phòng nhé.')
+
+    planned = tuple(step['args']['drop_slot'] for step in cycles)
+    expected = stated[:1] if primary_ok else stated
+    if stated and planned != expected:
+        raise PlacementBlocked('The plan does not match the requested shelf slots. Please restate the destination.' if en else
+                               'Kế hoạch chưa khớp các ô bạn yêu cầu. Bạn nói lại ô cần đặt nhé.')
+
+    if primary_ok:
+        primary, alternate = stated
+        # An unknown reading is not evidence that the primary slot is occupied.
+        if slots.get(primary) == 'full':
+            args = cycles[0]['args']
+            cargo = args['cargo_class']
+            if (cargo == 'medium' and alternate.startswith('A') or
+                    cargo == 'tall' and alternate.startswith('B')):
+                steps = [{'action': 'start_single_cycle', 'args': {**args, 'drop_slot': alternate}}]
+            else:
+                raise PlacementBlocked(
+                    f'{primary} is occupied and {alternate} does not match the requested cargo.' if en else
+                    f'Ô {primary} đã có hàng và ô {alternate} không phù hợp với loại pallet của kế hoạch.')
+    elif delegated and not stated:
+        if planned != ('auto',) or cycles[0]['args']['quantity'] != 1:
+            raise PlacementBlocked('Please specify the cargo and destination for each placement.' if en else
+                                   'Bạn cho mình loại pallet và ô đích của từng lượt nhé.')
+        args = cycles[0]['args']
+        cargo = args['cargo_class']
+        selected = next((slot for slot, state in slots.items() if state == 'empty' and
+                         (cargo == 'any' or slot.startswith('A' if cargo == 'medium' else 'B'))), None)
+        if selected is None:
+            raise PlacementBlocked('No compatible shelf slot is confirmed empty.' if en else
+                                   'Chưa xác nhận được ô kệ phù hợp đang trống.')
+        steps = [{'action': 'start_single_cycle', 'args': {
+            **args, 'drop_slot': selected, 'cargo_class': 'medium' if selected.startswith('A') else 'tall'}}]
+    elif any(slot != 'auto' for slot in planned) and not stated:
+        raise PlacementBlocked('No specific shelf slot was requested.' if en else
+                               'Bạn chưa chỉ định ô kệ này. Bạn muốn chọn ô nào?')
+    return steps
+
+
+def check_placement_slots(steps, slots, en):
+    for step in steps:
+        action, args = step['action'], step['args']
+        if action not in ('start_auto_cycle', 'start_single_cycle'):
+            continue
+        slot = args.get('drop_slot', 'auto')
+        if slot != 'auto':
+            check_placement_slot(slot, slots, en)
+            continue
+        cargo = args.get('cargo_class', 'any')
+        candidates = ('A1', 'A2') if cargo == 'medium' else ('B1', 'B2') if cargo == 'tall' else ('A1', 'A2', 'B1', 'B2')
+        states = [slots.get(candidate) for candidate in candidates]
+        if 'empty' in states:
+            continue
+        if all(state == 'full' for state in states):
+            if cargo == 'any':
+                raise PlacementBlocked('All four shelf slots are occupied. I can start once a slot is free.' if en else
+                                       'Kệ đã đầy cả 4 ô. Mình chỉ có thể bắt đầu lấy pallet khi có ô trống.')
+            names = ' và '.join(candidates) if not en else ' and '.join(candidates)
+            raise PlacementBlocked(f'Both compatible slots ({names}) are occupied. The pick was not started.' if en else
+                                   f'Hai ô phù hợp ({names}) đều có hàng. Xe chưa bắt đầu lấy pallet.')
+        raise PlacementBlocked('No compatible shelf slot is confirmed empty.' if en else
+                               'Chưa có dữ liệu xác nhận ô kệ phù hợp đang trống. Xe chưa bắt đầu lấy pallet.')
+
+
+def check_placement_slot(slot, slots, en):
+    state = slots.get(slot)
+    if state == 'empty':
+        return
+    if state == 'full':
+        raise PlacementBlocked(f'Slot {slot} is occupied. The pick was not started.' if en else
+                               f'Cảm biến báo ô {slot} đã có hàng. Xe chưa bắt đầu lấy pallet.')
+    raise PlacementBlocked(f'No current shelf reading confirms that {slot} is empty.' if en else
+                           f'Chưa có dữ liệu cảm biến mới xác nhận ô {slot} đang trống.')
 
 
 def validate_plan(plan, location, max_steps=8, allow_unmeasured_lift=False):

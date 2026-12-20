@@ -12,6 +12,7 @@ import json
 import math
 from copy import deepcopy
 import os
+import re
 import threading
 import time
 
@@ -91,12 +92,16 @@ except ImportError:  # chay theo tung file (python3 llm_command_node.py)
 
 
 try:
-    from .robot_queries import (answer_query, build_context, classify_query,
-                                nav_failure, reported_reason, resolve_reference)
+    from .robot_queries import (answer_query, build_context, classify_query, is_pick_intent_question,
+                                nav_failure, normalize, placement_retarget, reported_reason, resolve_reference, split_status_request)
+    from .llm_logic import (PlacementBlocked, check_placement_slot, check_placement_slots,
+                            direct_placement_slot, placement_plan)
     from .verbalizer import Verbalizer, has_safety_guidance
 except ImportError:
-    from amr_llm.robot_queries import (answer_query, build_context, classify_query,
-                                nav_failure, reported_reason, resolve_reference)
+    from amr_llm.robot_queries import (answer_query, build_context, classify_query, is_pick_intent_question,
+                                nav_failure, normalize, placement_retarget, reported_reason, resolve_reference, split_status_request)
+    from amr_llm.llm_logic import (PlacementBlocked, check_placement_slot, check_placement_slots,
+                                   direct_placement_slot, placement_plan)
     from amr_llm.verbalizer import Verbalizer, has_safety_guidance
 
 
@@ -200,6 +205,7 @@ class LLMCommandNode(ManualRecovery, Node):
         self._subjects = OrderedDict()
         self._verbalizer = Verbalizer(self.get_logger().debug)
         self._clarify_ctx = None
+        self._placement_followup = None
         self._sup_state = None
         self._sup_state_t = 0.0
         self._sup_status = None
@@ -309,6 +315,8 @@ class LLMCommandNode(ManualRecovery, Node):
                 message = (reported_reason(detail, en) or
                            ('I could not prepare this command for confirmation. Please check the request.' if en else
                             'Mình chưa lập được kế hoạch để xác nhận. Bạn kiểm tra lại yêu cầu nhé.'))
+            elif kind == 'placement_blocked':
+                message = detail
             else:
                 message = nav_failure(detail, False, en) or reported_reason(detail, en)
                 if not message:
@@ -614,11 +622,13 @@ class LLMCommandNode(ManualRecovery, Node):
         language = "auto"
         conversation = ""
         speech_confidence = None
+        observations_only = False
         raw = msg.data.strip()
         try:
             envelope = json.loads(raw)
             if isinstance(envelope, dict) and "text" in envelope:
                 raw = str(envelope.get("text", ""))
+                observations_only = envelope.get("observations_only") is True
                 language = str(envelope.get("language", "auto")).lower()
                 if isinstance(envelope.get("conversation_id"), str):
                     conversation = envelope["conversation_id"][:80]
@@ -628,6 +638,7 @@ class LLMCommandNode(ManualRecovery, Node):
             elif isinstance(envelope, dict) and envelope.get("internal_abort") is True:
                 with self._lock:
                     self._subjects.clear()
+                    self._placement_followup = None
                 if self._busy.locked():
                     self._abort.set()
                     self._confirm_evt.set()
@@ -649,13 +660,15 @@ class LLMCommandNode(ManualRecovery, Node):
             with self._lock:
                 self._pending_interrupt = None
                 self._subjects.pop(conversation, None)
+                self._placement_followup = None
             self._emergency_stop("stop command" if en else "lệnh dừng")
             return
         if speech_confidence is not None and speech_confidence < 0.55:
             prompt = ("I didn't catch that. Could you say it again?"
                       if en else "Mình nghe chưa rõ. Bạn nhắc lại được không?")
-            self._status("answer" if topics else "clarify", msg=prompt, low_confidence=True,
-                         observational=bool(topics), conversation_id=conversation,
+            read_only = bool(topics) or observations_only
+            self._status("answer" if read_only else "clarify", msg=prompt, low_confidence=True,
+                         observational=read_only, conversation_id=conversation,
                          language=language if language != "auto" else self._current_lang)
             return
         if topics:
@@ -664,8 +677,39 @@ class LLMCommandNode(ManualRecovery, Node):
             reply_language = language if language in ("vi", "en") else self._current_lang
             self._answer(topics, text, reply_language, conversation)
             return
+        questions = []
+        if not plan_reply:
+            questions, command = split_status_request(text)
+            if questions:
+                reply_language = language if language in ("vi", "en") else self._current_lang
+                replies = [self._answer(query_topics, question, reply_language, conversation, collect=True)
+                           for query_topics, question in questions]
+                self._status("answer", msg=" ".join(replies), observational=True,
+                             conversation_id=conversation, language=reply_language)
+                text = command
+        retarget = placement_retarget(text)
+        if observations_only:
+            if retarget:
+                self._status("answer", observational=True, conversation_id=conversation,
+                             msg=("Cancel the pending plan before changing the slot." if en else
+                                  "Bạn hủy kế hoạch đang chờ xác nhận trước khi đổi ô nhé."),
+                             language=language if language != "auto" else self._current_lang)
+            return
         with self._lock:
-            self._subjects.pop(conversation, None)
+            if plan_reply or not questions:
+                self._subjects.pop(conversation, None)
+            previous = getattr(self, '_placement_followup', None)
+            if previous and previous[3] == conversation:
+                self._placement_followup = None
+        if retarget:
+            if (not conversation or not previous or previous[3] != conversation or
+                    time.monotonic() - previous[2] > 90 or self._busy.locked()):
+                self._status("answer", observational=True, conversation_id=conversation,
+                             msg=("Please give the full placement request with the new slot." if en else
+                                  "Bạn gửi lại yêu cầu đặt pallet kèm ô mới nhé."),
+                             language=language if language != "auto" else self._current_lang)
+                return
+            text = re.sub(rf'\b{previous[1]}\b', retarget, previous[0], flags=re.IGNORECASE)
         if language in ("vi", "en"):
             self._current_lang = language
         coordinator_resume = (resume_requested(text) and self._sup_state == "RECOVERY")
@@ -749,7 +793,7 @@ class LLMCommandNode(ManualRecovery, Node):
         self._confirm_evt.set()
         self._status("stopped", msg=f"{why} (mission={state or 'unknown'})")
 
-    def _answer(self, topics, text, language, conversation):
+    def _answer(self, topics, text, language, conversation, *, collect=False):
         verbalizer = getattr(self, '_verbalizer', None)
         enabled = verbalizer is not None and self.get_parameter('verbalizer_enabled').value
         with self._lock:
@@ -770,6 +814,8 @@ class LLMCommandNode(ManualRecovery, Node):
         if 'resume' in topics and self._manual_checkpoint and self._manual_checkpoint.get('paused_at') is not None:
             context['manual_resume_reason'] = self._manual_resume_blocked()
         facts = answer_query(topics, context, text, language, slots)
+        if collect:
+            return facts
 
         def publish(reply):
             if enabled and not self.get_parameter('verbalizer_enabled').value:
@@ -794,10 +840,12 @@ class LLMCommandNode(ManualRecovery, Node):
         self._cycle_run_id = None
         self._cycle_operation_id = None
         self._current_command_text = text
+        fixed_slot = None
         try:
             self._status("planning", msg=text, language=language)
             ctx, self._clarify_ctx = self._clarify_ctx, None
-            if ctx and ctx[3] == conversation and time.time() - ctx[2] < 90:
+            followup = ctx and ctx[3] == conversation and time.time() - ctx[2] < 90
+            if followup:
                 if en:
                     request = (f"Original request: {ctx[0]}\nRobot asked: {ctx[1]}\n"
                                f"User replied: {text}\n"
@@ -809,8 +857,23 @@ class LLMCommandNode(ManualRecovery, Node):
                 base = f"{ctx[0]} ({text})"
             else:
                 request, base = text, text
+            if is_pick_intent_question(text):
+                slots = self._mission_context()['shelf']['slots']
+                if slots and all(state == 'full' for state in slots.values()):
+                    question = ('All four shelf slots are occupied. Do you just want the robot to drive to P_1?' if en else
+                                'Kệ đã đầy cả 4 ô, nên chưa thể chạy Auto lấy pallet. Bạn chỉ muốn xe đi tới P_1 thôi phải không?')
+                else:
+                    question = ('Do you want an automatic pallet run or just a drive to P_1?' if en else
+                                'Bạn muốn chạy Auto lấy pallet hay chỉ đi tới P_1?')
+                self._clarify_ctx = (text, question, time.time(), conversation)
+                self._status('clarify', msg=question, language=language, conversation_id=conversation)
+                return
+            fixed_slot = direct_placement_slot(base)
+            if fixed_slot:
+                check_placement_slot(fixed_slot, self._mission_context()['shelf']['slots'], en)
             t0 = time.time()
             coordinator_owns_resume = self._sup_state == "RECOVERY" or self._retrieval_state == "RECOVERY"
+            pick_choice = normalize(text).strip(' .!?') if followup and is_pick_intent_question(ctx[0]) else ''
             scope = resume_scope(text)
             resume_cp = (self._manual_checkpoint if resume_requested(text) and scope != "mission"
                          and (scope == "manual" or not coordinator_owns_resume) else None)
@@ -823,6 +886,10 @@ class LLMCommandNode(ManualRecovery, Node):
             elif resume_requested(text):
                 plan = {"steps": [{"action": "resume_cycle", "args": {}}],
                         "say": "Resume the interrupted mission" if en else "Tiếp tục mission đang bị gián đoạn"}
+            elif pick_choice in ('tu dong', 'auto', 'automatic'):
+                plan = {"steps": [{"action": "start_auto_cycle", "args": {}}]}
+            elif re.fullmatch(r'(?:chi di(?: chuyen)?(?: toi| den)?|just (?:drive|go) to) p_?1', pick_choice):
+                plan = {"steps": [{"action": "quick_goal", "args": {"target": "P_1"}}]}
             else:
                 plan = self._plan(request, language)
             self.get_logger().info(f"LLM trả lời sau {time.time() - t0:.2f}s: {plan}")
@@ -842,19 +909,33 @@ class LLMCommandNode(ManualRecovery, Node):
                 topic = steps[0]["args"]["topic"]
                 self._answer([topic], text, language, conversation)
                 return
+            slots = self._mission_context()['shelf']['slots']
+            original_steps = steps
+            steps = placement_plan(steps, base, slots, en)
+            check_placement_slots(steps, slots, en)
             summary = self._action_summary(steps, language, self._location)
+            # A resolved destination may differ from the planner's initial wording.
+            say = " ".join(summary) if steps[0]["action"] == "start_single_cycle" else plan.get("say")
+            fallback = (original_steps[0]["args"]["drop_slot"] if original_steps != steps
+                        and original_steps[0]["action"] == "start_single_cycle" else "auto")
+            if fallback != "auto":
+                say = (f'Slot {fallback} is occupied. {say}' if en else
+                       f'Ô {fallback} đã có hàng. {say}')
             self._confirm_evt.clear()
             self._confirm_val = False
             self.pub_plan.publish(String(data=json.dumps(
-                {"say": spoken_text(plan.get("say")), "steps": steps,
+                {"say": spoken_text(say), "steps": steps,
                  "action_summary": summary, "language": language}, ensure_ascii=False)))
             if not p("require_confirm").value:
                 self.get_logger().warning("require_confirm=false bị bỏ qua")
-            self._status("waiting_confirm", msg="review_required", say=plan.get("say", ""),
+            self._status("waiting_confirm", msg="review_required", say=say or "",
                          steps=steps, action_summary=summary, confirm_required=True,
                          language=language)
             if not self._wait_confirm():
                 if not self._switching_command:
+                    if fixed_slot and conversation and not self._abort.is_set():
+                        with self._lock:
+                            self._placement_followup = (base, fixed_slot, time.monotonic(), conversation)
                     cancel_msg = "Not confirmed" if en else "Chưa được xác nhận"
                     self._status("cancelled", msg=cancel_msg, language=language)
                 return
@@ -867,9 +948,14 @@ class LLMCommandNode(ManualRecovery, Node):
                              if en else "Trạng thái robot thay đổi; hãy gửi lại lệnh.")
                 self._status("stale_plan", msg=stale_msg, language=language)
                 return
+            slots = self._mission_context()['shelf']['slots']
+            check_placement_slots(steps, slots, en)
+            if fallback != 'auto' and slots.get(fallback) != 'full':
+                raise PlacementBlocked('The primary slot changed state. Please request a new plan.' if en else
+                                       'Trạng thái ô chính đã thay đổi. Bạn gửi lại yêu cầu để mình kiểm tra nhé.')
             try:
                 self._run_plan(steps, language, resume_checkpoint=resume_cp)
-            except Aborted:
+            except (Aborted, PlacementBlocked):
                 raise
             except Exception as exc:
                 self._status("failed", msg=str(exc), language=language)
@@ -879,6 +965,11 @@ class LLMCommandNode(ManualRecovery, Node):
         except PlannerUnavailable as exc:
             self._status("error", msg=str(exc), language=language,
                          error_kind="planner_connection" if exc.connection_failed else "planner")
+        except PlacementBlocked as exc:
+            if fixed_slot and conversation:
+                with self._lock:
+                    self._placement_followup = (base, fixed_slot, time.monotonic(), conversation)
+            self._status("failed", msg=str(exc), error_kind="placement_blocked", language=language)
         except ValueError as exc:
             # The planner may return a mixed or incomplete action despite its prompt.
             detail = str(exc)
@@ -1101,12 +1192,12 @@ class LLMCommandNode(ManualRecovery, Node):
                 cargo = args.get("cargo_class", "any")
                 qty = args.get("quantity", 1)
                 slot = args.get("drop_slot", "auto")
-                cargo_label = {"any": "any cargo", "medium": "medium boxes",
-                               "tall": "tall boxes"}.get(cargo, cargo)
+                cargo_label = ({"any": "any cargo", "medium": "medium boxes", "tall": "tall boxes"} if en else
+                               {"any": "", "medium": " loại vừa", "tall": " loại cao"})[cargo]
                 destination = f" in slot {slot}" if slot != "auto" else " on a compatible shelf"
                 summary.append((f"Pick and place {qty} {cargo_label}{destination}, then return HOME"
                                 if en else
-                                f"Lấy và đặt {qty} sản phẩm loại {cargo_label} "
+                                f"Lấy và đặt {qty} pallet{cargo_label} "
                                 f"{'vào ô ' + slot if slot != 'auto' else 'lên ô kệ phù hợp'}, rồi về HOME"))
             elif action == "stop_cycle":
                 summary.append("Stop pallet cycle" if en else "Dừng chu trình pallet")
@@ -1376,6 +1467,10 @@ class LLMCommandNode(ManualRecovery, Node):
 
         try:
             status = self._fresh_supervisor_status()
+            placements = [{"action": "start_auto_cycle", "args": {}}] if run_mode == "auto" else [
+                {"action": "start_single_cycle", "args": task} for task in
+                (queue or [{"cargo_class": cargo_class, "drop_slot": drop_slot}])]
+            check_placement_slots(placements, self._mission_context()['shelf']['slots'], en)
 
             # RÀNG BUỘC CỐT LÕI: Chỉ chặn khi xe BÁO ĐANG MANG PALLET THẬT (cargo is True)
             if status.get("cargo") is True:
@@ -1440,6 +1535,8 @@ class LLMCommandNode(ManualRecovery, Node):
                         else "/mission/start đã nhận nhưng chưa xác nhận được trạng thái hoạt động với run_id mới")
 
         except Aborted:
+            raise
+        except PlacementBlocked:
             raise
         except Exception as exc:  # noqa: BLE001
             return fail(f"Error starting cycle: {type(exc).__name__}: {exc}" if en

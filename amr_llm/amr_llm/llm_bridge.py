@@ -13,9 +13,9 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from std_srvs.srv import SetBool, Trigger
 
 try:
-    from .robot_queries import classify_query
+    from .robot_queries import classify_query, placement_retarget, split_status_request
 except ImportError:
-    from amr_llm.robot_queries import classify_query
+    from amr_llm.robot_queries import classify_query, placement_retarget, split_status_request
 
 LOCATIONS = ("home", "p1", "d1", "d2", "unknown")
 MAX_TEXT_LEN = 300
@@ -266,20 +266,30 @@ class LLMBridge:
                               and status.get('conversation_id', '') == conversation
                               and time.time() < status.get('clarify_until', float('inf')))
                 query = classify_query(text, plan_reply=plan_reply)
-                problem = self._precheck() if self._precheck and not query else None
+                pending_revision = status.get('state') in ('waiting_confirm', 'confirm_interrupt') and placement_retarget(text)
+                problem = self._precheck() if self._precheck and not query and not pending_revision else None
                 if problem:
+                    questions, _ = split_status_request(text) if not plan_reply else ([], text)
+                    if questions:
+                        self._session_reset = False
+                        self._pub_cmd.publish(String(data=json.dumps({
+                            "text": text, "language": language, "conversation_id": conversation,
+                            "speech_confidence": confidence, "observations_only": True,
+                        }, ensure_ascii=False)))
                     code = ('navigation' if problem.startswith('Nav2') else
                             'route' if problem.startswith('Route graph') else 'telemetry')
                     self._web_node.get_logger().warning(problem)
                     return {**self._resp(name, "error"), "reason_code": code}
                 self._session_reset = False
-                if not query:
+                if not query and not pending_revision:
                     self.clear_status("pending", "Đang nhận yêu cầu mới")
                 envelope = {"text": text, "language": language}
                 if conversation:
                     envelope['conversation_id'] = conversation
                 if confidence is not None:
                     envelope["speech_confidence"] = confidence
+                if pending_revision:
+                    envelope["observations_only"] = True
                 self._pub_cmd.publish(String(data=json.dumps(envelope, ensure_ascii=False)))
             elif name == "llm_stop":
                 self._pub_cmd.publish(String(data="dừng"))

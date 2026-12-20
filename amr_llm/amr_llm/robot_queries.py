@@ -46,7 +46,7 @@ def normalize(text):
 
 SLOT = r'\b[ab][12]\b'
 SLOT_REF = r'\b(?:o (?:do|nay|ay)|(?:that|this) slot|no|it)\b'
-WHY_AGAIN = r'(?:(?:the |vay )?(?:tai sao|vi sao|sao|why)(?: (?:vay|the|lai the|is that))?|nguyen nhan (?:la )?gi)'
+WHY_AGAIN = r'(?:(?:the |vay )?(?:tai sao|vi sao|sao|why)(?: (?:vay|the|lai the|is that))?|nguyen nhan (?:la )?gi|(?:vay )?la sao(?: vay)?|what do you mean)'
 RESUME_CHECK = (r'(?:(?:(?:the |vay )?(?:bay gio |gio )?(?:xe )?(?:co the )?'
                 r'(?:resume|chay tiep|tiep tuc)(?: mission)? (?:duoc (?:chua|khong)|chua)(?: vay| a| nhi)?)'
                 r'|(?:can (?:we|it|the robot)|is it possible to) (?:resume|continue)(?: now)?)')
@@ -56,14 +56,64 @@ def mentioned_slots(text):
     return tuple(dict.fromkeys(slot.upper() for slot in re.findall(SLOT, normalize(text))))
 
 
+def placement_retarget(text):
+    match = re.fullmatch(r'(?:(?:doi|chuyen) (?:sang|qua)|(?:change|switch) to) (?:o |slot )?([ab][12])',
+                         normalize(text).strip(' .!?'))
+    return match[1].upper() if match else None
+
+
+def is_pick_intent_question(text):
+    return bool(re.fullmatch(
+        r'(?:(?:xe )?(?:co the )?di lay (?:hang|pallet) duoc (?:khong|ko|k)|'
+        r'can (?:you|the robot) go pick up (?:a pallet|the cargo))',
+        normalize(text).strip(' .?!')))
+
+
+def split_status_request(text):
+    """Take independent questions from the front of a command."""
+    questions = []
+    command = text
+    separator = r'[?;\n]+|,\s*|\s+(?:rồi|sau đó|then|và|and)\s+'
+    # Try each boundary, so an internal "and" in a status question can stay.
+    while not classify_query(command):
+        for boundary in re.finditer(separator, command, re.IGNORECASE):
+            question = command[:boundary.start()].strip()
+            remainder = command[boundary.end():].strip()
+            topics = classify_query(question)
+            if (re.search(r'\d$', question) and re.match(r'\d', remainder)
+                    and boundary.group().startswith(',')):
+                continue
+            if (remainder and topics and topics != ['clarification']
+                    and not re.search(r'\b(?:neu|if|unless)\b', normalize(question))
+                    and not re.match(r'^(?:(?:còn|nếu)\b|if\b|unless\b)', question, re.IGNORECASE)
+                    and not re.fullmatch(SLOT, normalize(question))):
+                questions.append((topics, question))
+                command = remainder
+                break
+        else:
+            break
+    if questions and not classify_query(command):
+        return questions, command
+    return [], text
+
+
 def classify_query(text, *, plan_reply=False):
     """Recognize informational requests before the motion interrupt path.
 
-    Mixed questions + movement requests go through normal plan validation.
+    Mixed requests keep the control portion in normal plan validation.
     Unrecognized questions ask for clarification without interrupting a task.
     """
     t = normalize(text).strip()
     phrase = t.rstrip(' ?.!,')
+    if re.fullmatch(r'(?:xe )?co (?:the )?di lay (?:hang|pallet) duoc (?:khong|ko|k)', phrase):
+        return ['pick_availability']
+    if re.search(r'\b(?:nguoi van hanh|operator)\b.*\b(?:kiem tra (?:cai )?gi|(?:check|inspect)(?: exactly)?)$', phrase):
+        return ['fault']
+    if is_pick_intent_question(phrase):
+        return None
+    if re.search(r'\b(?:(?:neu|if)\b.+|[ab][12]\s+trong\s+)'
+                 r'\b(?:thi\s+(?:dat|lay|cho xe)|then\s+(?:place|pick|put|move))\b', phrase):
+        return None
     if re.fullmatch(RESUME_CHECK, phrase):
         return ['resume']
     if re.fullmatch(r'(?:con (?:bay )?gio(?: thi sao)?|gio thi sao|what about now|and now)', phrase):
@@ -109,7 +159,7 @@ def classify_query(text, *, plan_reply=False):
         # include its overview only when explicitly requested as well.
         if len(profile_topics) > 1 and 'project' in profile_topics and not re.search(r'\b(?:gioi thieu|tong quan|overview)\b', t):
             profile_topics.remove('project')
-    question = bool(re.search(r'\b(?:sao|bao nhieu|bao gio|bao lau|may|gi|nao|khong|chua|when|tai sao|vi sao|the nao|lam gi|o dau|how|what|which|why|where|can|is|are)\b|\?', t))
+    question = bool(re.search(r'\b(?:sao|bao nhieu|bao gio|bao lau|may|gi|nao|khong|ko|chua|when|tai sao|vi sao|the nao|lam gi|o dau|how|what|which|why|where|can|is|are)\b|\?', t))
     report = bool(re.search(r'\b(?:ton kho|trang thai|tien do|kiem tra|tom tat|che do hien tai|bao cao|thong ke|cho biet|cho toi biet|giai thich|ke chuyen|inventory|status|progress|capabilities|tell me|explain)\b', t))
     slot_followup = bool(re.search(r'\b(?:con|the con|what about|how about)\s+[ab][12]\b', t))
     if not (question or report or profile_topics or slot_followup):
@@ -160,7 +210,7 @@ def resolve_reference(topics, text, previous):
     if topics == ['refresh']:
         return (list(prior_topics), prior_slots) if prior_topics else (['clarification'], ())
     if topics == ['followup']:
-        if len(prior_topics) == 1 and prior_topics[0] in ('fault', 'mission', 'resume', 'health'):
+        if len(prior_topics) == 1 and prior_topics[0] in ('fault', 'mission', 'resume', 'health', 'pick_availability'):
             topics = ['fault' if prior_topics[0] == 'mission' else prior_topics[0]]
         elif not prior_topics:
             topics = ['cause_clarification']
@@ -231,8 +281,10 @@ def build_context(*, supervisor=None, supervisor_age=None, pallet=None, pallet_a
         'cargo': cargo, 'cargo_type': cargo_type,
         'pallet_state': pm.get('state', 'unknown') if pf else 'unknown',
         'pallet_status_age_s': pallet_age,
-        'pallet_message': str(pm.get('msg') or '')[:600] if pf else '',
-        'pallet_fail_phase': pm.get('fail_phase') if pf else None,
+        'pallet_message': (str(pm.get('msg') or '')[:600] if pf else
+                           str(sup.get('pm_msg') or '')[:600] if sf and sup.get('pm_status_fresh') is True else ''),
+        'pallet_fail_phase': (pm.get('fail_phase') if pf else
+                              sup.get('pm_fail_phase') if sf and sup.get('pm_status_fresh') is True else None),
         'lift_cm': height,
         'battery_percent': number(battery, 0, 100) if fresh(battery_age, 5) else None,
         'operating_mode': mode, 'location_hint': location,
@@ -298,6 +350,21 @@ def answer_query(topics, context, text='', language='vi', slots=None):
         replies.append(_shelf_reply(context['shelf'], slots, t, 'slot_contents' in topics, en))
     if 'mission' in topics or 'fault' in topics:
         replies.append(_mission_reply(context, t, 'fault' in topics, en))
+    if 'pick_availability' in topics:
+        shelf = context['shelf']
+        if shelf['full'] == shelf['capacity']:
+            replies.append('All four slots are occupied. Auto pickup needs a free slot.' if en else
+                           'Kệ đã đầy cả 4 ô. Cần có ô trống trước khi chạy Auto lấy thêm pallet.')
+        elif (context['supervisor_state'] in ('FAILED', 'RECOVERY', 'STOPPED')
+              or context['handling_status'] == 'NEED_OPERATOR' and context['supervisor_state'] != 'DONE'
+              or context['retrieval']['state'] == 'RECOVERY'):
+            replies.append(_mission_reply(context, t, True, en))
+        elif not shelf['empty']:
+            replies.append('I have no current reading confirming a free slot.' if en else
+                           'Chưa có số đo mới xác nhận ô kệ nào trống để nhận thêm pallet.')
+        else:
+            replies.append('The rack has space. The robot still checks readiness before starting.' if en else
+                           'Kệ có ô trống. Xe còn phải kiểm tra điều kiện khởi động trước khi chạy Auto.')
     if 'resume' in topics:
         replies.append(_resume_reply(context, en))
     if 'cargo' in topics:
@@ -470,6 +537,11 @@ def _mission_reply(c, text, why, en):
     state = r['state'] if retrieval else c['supervisor_state']
     message = r['message'] if retrieval else c['mission_message']
     handling = state if retrieval else c['handling_status']
+    if not retrieval and state == 'DONE' and handling == 'NEED_OPERATOR':
+        handling = state
+    if not retrieval and state == 'DONE' and why and c['pallet_state'] not in ('LIFTING', 'LOWERING', 'ALIGNING', 'INSERTING', 'DETECTING'):
+        return ('The supervisor has confirmed completion. There is no inspection request for this run.' if en else
+                'Supervisor đã báo nhiệm vụ hoàn tất. Nhiệm vụ này không còn yêu cầu người vận hành kiểm tra.')
     if state in ('FAILED', 'RECOVERY', 'STOPPED'):
         home = (r['recovery_from'] == 'RETURNING_HOME' if retrieval else
                 c['resume_state'] == 'RETURN_HOME' or c['active_mission'] == 'return_home')
@@ -501,6 +573,20 @@ def _mission_reply(c, text, why, en):
         if yaw is not None:
             line += (f' Measured angle error is {yaw:g}°.' if en else
                      ' Góc lệch đo được là ' + f'{yaw:g}'.replace('.', ',') + '°.')
+    if activity == 'NEED_OPERATOR':
+        detail = reported_reason(message, en) or reported_reason(c['pallet_message'], en)
+        if detail:
+            line += ' ' + detail
+        else:
+            phase = c['pallet_fail_phase']
+            phase_hint = {
+                'ULTRASONIC': ('Dừng ở bước xác nhận khoảng cách siêu âm khi đưa càng vào.', 'Stopped during the ultrasonic insertion check.'),
+                'NAVIGATION': ('Dừng ở bước điều hướng tới pallet.', 'Stopped while navigating to the pallet.'),
+                'MAP_TRIM': ('Dừng ở bước kiểm tra định vị khi căn pallet.', 'Stopped while checking localization for pallet alignment.'),
+            }.get(phase)
+            line += ' ' + (phase_hint[en] if phase_hint else
+                           'The controller has not reported what to inspect.' if en else
+                           'Bộ điều khiển chưa báo cụ thể cần kiểm tra gì.')
     if why and activity not in ('AUTO_RECOVERING', 'NEED_OPERATOR', 'WAITING_FOR_SENSOR'):
         line += (' I have no reported cause for that stop.' if en else ' Mình chưa thấy nguyên nhân của lần dừng bạn hỏi.')
     if not retrieval and re.search(r'\b(?:tien do|da dat|bao nhieu|progress|placed|how many|eta)\b', text):
@@ -520,6 +606,7 @@ def reported_reason(detail, en):
         'waiting for nav2 idle status': ('Nav2 chưa báo đã kết thúc điều hướng.', 'Nav2 has not reported idle yet.'),
         'nav2 has not confirmed idle': ('Nav2 chưa báo đã kết thúc điều hướng.', 'Nav2 has not reported idle yet.'),
         'waiting for fresh odometry and a stationary robot': ('Xe đang chờ số đo xác nhận đã đứng yên.', 'Waiting for a reading confirming the robot is stationary.'),
+        'home retry withheld: stationary odometry not confirmed': ('Xe tạm dừng lượt thử về HOME vì odometry chưa xác nhận xe đã đứng yên.', 'The HOME retry was held because odometry did not confirm the robot was stationary.'),
         'waiting for fresh pallet/cargo status after stop': ('Chưa có cập nhật về hàng trên càng sau khi dừng.', 'Cargo status has not been updated since the stop.'),
         'camera is not ready': ('Camera chưa sẵn sàng.', 'The camera is not ready.'),
         'route graph missing or stale': ('Xe chưa có dữ liệu tuyến đường mới.', 'Current route data is unavailable.'),
@@ -527,6 +614,17 @@ def reported_reason(detail, en):
         'cargo state unknown': ('Chưa xác định được hàng trên càng.', 'Cargo status is unknown.'),
     }
     message = normalize(detail).strip().rstrip('.')
+    refusal = re.search(r'\bo ke ([ab][12]): (cam bien bao co hang|vua dat pallet, dang cho cam bien xac nhan co hang|chua co du lieu cam bien ke hop le va con moi)', message)
+    if refusal:
+        slot, reason = refusal[1].upper(), refusal[2]
+        if reason == 'cam bien bao co hang':
+            return (f'Slot {slot} is occupied. The pick was not started.' if en else
+                    f'Cảm biến báo ô {slot} đã có hàng. Xe chưa bắt đầu lấy pallet.')
+        if reason.startswith('vua dat'):
+            return (f'Slot {slot} is reserved while the sensor confirms the previous placement.' if en else
+                    f'Ô {slot} vừa được đặt pallet. Xe đang chờ cảm biến xác nhận.')
+        return (f'There is no current shelf reading for {slot}.' if en else
+                f'Chưa có dữ liệu cảm biến mới cho ô {slot}.')
     if message in facts:
         return facts[message][en]
     known_reports = (

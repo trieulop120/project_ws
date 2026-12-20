@@ -157,7 +157,7 @@ DEFAULTS = {
     'pallet_lat_offset_m': 0.0,     # Positive shifts the target left in the pallet frame.
     'pallet_yaw_offset_deg': 0.0,   # Positive turns the target left.
     # Additional PICK trim for a pallet facing the robot within 10 degrees.
-    'pick_frontal_lat_offset_m': 0.02,
+    'pick_frontal_lat_offset_m': -0.01,
     'pick_frontal_yaw_offset_deg': 0.0,
     'pick_frontal_right_lat_offset_m': -0.03,
     'pick_frontal_right_yaw_offset_deg': 3.0,
@@ -196,7 +196,7 @@ DEFAULTS = {
     'pulse_gain': 0.6,              # moi nhip xoay ~60% goc con lai; tu giam 1/2 neu phat hien vot qua
     'max_pulses': 14,
     'rot_settle_s': 0.5,
-    'lat_tol_cm': 2.5,              # lech ngang > nguong -> di ngang (cong gate_lat_cm van bat 2cm)
+    'lat_tol_cm': 1.5,              # lech ngang > nguong -> di ngang (cong gate_lat_cm van bat 3cm)
     'max_sidestep_m': 0.30,
     'max_sidesteps': 2,
     'side_speed': 0.04,
